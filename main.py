@@ -261,6 +261,8 @@ def kb_home(uid):
     if PAY_ENABLED:
         rows.append([B(tr(lg, "btn_pay"), "pay:start")])
     rows.append([B("👥 دعوة الزملاء | Invite", "ref:info")])
+    if ADMIN_ID:
+        rows.append([B("💬 ملاحظات | Feedback", "fb:start")])
     return InlineKeyboardMarkup(rows)
 
 
@@ -389,6 +391,7 @@ async def execute(msg, uid, context, extra=None):
         await msg.reply_text("⚠️ " + tr(lg, e.key, **e.kw))
     except Exception:
         log.exception("tool %s failed", key)
+        await report_error(context.bot, f"tool:{key}", traceback.format_exc(), uid)
         fatal = True
         await msg.reply_text(tr(lg, "err_generic"))
     finally:
@@ -516,6 +519,9 @@ async def on_media(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg, ud = update.message, context.user_data
     uid = msg.from_user.id
     lg = L(uid)
+    if ud.get("fb") or ud.get("fb_reply"):
+        await fb_message(update, context)
+        return
     if ud.get("pay"):
         await pay_media(update, context)
         return
@@ -584,6 +590,9 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg, ud = update.message, context.user_data
     uid = msg.from_user.id
     lg = L(uid)
+    if ud.get("fb") or ud.get("fb_reply"):
+        await fb_message(update, context)
+        return
     if ud.get("pay"):
         await pay_text(update, context)
         return
@@ -1064,7 +1073,498 @@ async def backup_loop(bot):
         await asyncio.sleep(max(1, BACKUP_HOURS) * 3600)
 
 
+# ═════════════════════════════════════════════════════════════════════════════
+# EXTRAS (added): private-chat only, feedback button, error log, VIP list,
+# hosting check, daily tool tip. Nothing above this block was removed.
+# Optional env vars: FB_DAILY, TIP_HOUR, TIP_CHAT, HEARTBEAT_HOUR, VIP_WARN_HOURS
+# ═════════════════════════════════════════════════════════════════════════════
+import traceback
+
+from telegram.error import NetworkError
+
+FB_DAILY = _int_env("FB_DAILY", 3)                  # feedback messages allowed per student per day
+TIP_HOUR = _int_env("TIP_HOUR", 18)                 # hour (bot timezone) of the daily tool tip
+TIP_CHAT = os.environ.get("TIP_CHAT", "").strip() or FORCE_CHANNEL   # where the tip is posted (off = disabled)
+if TIP_CHAT.lower() in ("0", "off", "no", "none"):
+    TIP_CHAT = ""
+HEARTBEAT_HOUR = _int_env("HEARTBEAT_HOUR", 9)      # hour of the daily "bot is alive" message to the admin
+VIP_WARN_HOURS = _int_env("VIP_WARN_HOURS", 2)      # warn a VIP this many hours before the pass ends
+START_TIME = time.time()
+_FOREVER = 5 * 365 * 86400                          # a pass longer than this is the owner-code pass
+
+TOOL_INFO = {
+    "img2pdf": "تجمع عدة صور في ملف PDF واحد مرتّب.",
+    "compress": "تصغّر حجم الصورة لتسهل مشاركتها وترسل بسرعة مع النت الضعيف.",
+    "imgconv": "تحوّل صورتك من صيغة إلى أخرى (مثل PNG و JPG و WEBP).",
+    "ocr": "تستخرج النص المكتوب من الصورة لتنسخه وتعدّل عليه.",
+    "pdf_text": "تستخرج النص من ملف PDF.",
+    "pdf2word": "تحوّل ملف PDF إلى ملف Word قابل للتعديل.",
+    "office2pdf": "تحوّل ملفات Word وPowerPoint وExcel والنصوص إلى PDF.",
+    "merge": "تدمج عدة ملفات PDF في ملف واحد.",
+    "split": "تقسّم ملف PDF وتستخرج منه الصفحات التي تريدها.",
+    "stt_ar": "تحوّل التسجيل الصوتي العربي (محاضرة أو رسالة صوتية) إلى نص مكتوب.",
+    "stt_en": "تحوّل التسجيل الصوتي الإنجليزي إلى نص مكتوب.",
+    "tts": "تحوّل النص إلى صوت مسموع.",
+    "text2pdf": "تحوّل أي نص تكتبه إلى ملف PDF جاهز.",
+    "translate": "تترجم النصوص بين اللغات.",
+    "define": "تشرح لك معنى الكلمة.",
+    "calc": "آلة حاسبة تحلّ العمليات الحسابية مباشرة داخل المحادثة.",
+    "gpa": "تحسب معدلك التراكمي.",
+    "qr": "تنشئ لك رمز QR لأي رابط أو نص.",
+    "units": "تحوّل بين وحدات القياس (طول، وزن، حرارة...).",
+    "quad": "تحلّ المعادلات التربيعية.",
+    "nums": "أداة للتعامل مع الأرقام والأرقام العربية والإنجليزية.",
+    "wordcount": "تعدّ كلمات وحروف نصك، مفيدة للتقارير والأبحاث.",
+    "summarize": "تلخّص لك النص الطويل في أهم نقاطه.",
+    "cite": "تساعدك في تنسيق المراجع والاقتباسات للبحوث.",
+    "countdown": "عدّاد تنازلي لموعد مهم مثل يوم الامتحان.",
+    "timer": "مؤقت مذاكرة من 1 إلى 180 دقيقة، ينبهك البوت عند انتهاء الوقت.",
+}
+
+
+def init_extra_db():
+    _db("CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT)")
+    _db("CREATE TABLE IF NOT EXISTS feedback (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, created INTEGER)")
+    _db("CREATE TABLE IF NOT EXISTS errors (id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER, place TEXT, "
+        "user_id INTEGER, summary TEXT, tb TEXT)")
+    _db("CREATE TABLE IF NOT EXISTS vip_warned (user_id INTEGER, until INTEGER, PRIMARY KEY(user_id, until))")
+
+
+def kv_get(k, default=None):
+    r = _db("SELECT v FROM kv WHERE k=?", (k,), "one")
+    return r[0] if r else default
+
+
+def kv_set(k, v):
+    _db("INSERT INTO kv(k, v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", (k, str(v)))
+
+
+def _fmt_dur(sec):
+    sec = max(0, int(sec))
+    d, r = divmod(sec, 86400)
+    h, r = divmod(r, 3600)
+    m = r // 60
+    if d:
+        return f"{d} يوم {h} س"
+    if h:
+        return f"{h} س {m} د"
+    return f"{m} د"
+
+
+def _midnight_ts():
+    return int(datetime.now(TZ).replace(hour=0, minute=0, second=0, microsecond=0).timestamp())
+
+
+# ───────────────────────── 1) private chats only ─────────────────────────
+async def private_only(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Runs before everything (group -3): the bot ignores groups and channels completely.
+    The forced-join check still works, because it only calls get_chat_member."""
+    chat = update.effective_chat
+    if chat is not None and chat.type != "private":
+        raise ApplicationHandlerStop
+
+
+# ───────────────────────── 2) feedback button ─────────────────────────
+def fb_count_today(uid):
+    r = _db("SELECT COUNT(*) FROM feedback WHERE user_id=? AND created>=?", (uid, _midnight_ts()), "one")
+    return r[0] if r else 0
+
+
+async def on_extra_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    await q.answer()
+    data, uid = q.data, q.from_user.id
+    if data == "fb:start":
+        if not ADMIN_ID:
+            return
+        if uid != ADMIN_ID and fb_count_today(uid) >= FB_DAILY:
+            await q.message.reply_text(f"⚠️ وصلت للحد اليومي للملاحظات ({FB_DAILY}). جرّب غداً.\n"
+                                       "⚠️ Daily feedback limit reached.", reply_markup=kb_back(uid))
+            return
+        reset_state(context)
+        context.user_data["fb"] = True
+        await q.message.reply_text("💬 اكتب ملاحظتك أو مشكلتك الآن (نص، أو صورة/ملف يوضّح المشكلة).\n\n"
+                                   "💬 Write your feedback or problem now.", reply_markup=kb_cancel(uid))
+    elif data.startswith("fb:reply:"):
+        if uid != ADMIN_ID:
+            return
+        try:
+            target = int(data.split(":")[2])
+        except (IndexError, ValueError):
+            return
+        reset_state(context)
+        context.user_data["fb_reply"] = target
+        await q.message.reply_text(f"↩️ اكتب ردك على الطالب {target} الآن (أو /cancel للإلغاء).")
+
+
+async def fb_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Called from on_text / on_media while the user is in feedback mode (or the admin is replying)."""
+    msg, ud = update.message, context.user_data
+    u = msg.from_user
+    if ud.get("fb_reply") and u.id == ADMIN_ID:  # the admin answers a student
+        target = ud.pop("fb_reply")
+        try:
+            if msg.text:
+                await context.bot.send_message(target, "📩 رد من إدارة البوت:\n\n" + msg.text)
+            else:
+                await context.bot.send_message(target, "📩 رد من إدارة البوت:")
+                await context.bot.copy_message(target, msg.chat_id, msg.message_id)
+            await msg.reply_text("✅ وصل ردك للطالب.")
+        except Exception as e:
+            log.exception("feedback reply failed")
+            await msg.reply_text(f"⚠️ تعذّر إرسال الرد (ربما أوقف الطالب البوت): {e}")
+        return
+    if not ud.get("fb"):
+        return
+    if u.id != ADMIN_ID and fb_count_today(u.id) >= FB_DAILY:
+        reset_state(context)
+        await msg.reply_text(f"⚠️ وصلت للحد اليومي للملاحظات ({FB_DAILY}). جرّب غداً.", reply_markup=kb_back(u.id))
+        return
+    fid = _db("INSERT INTO feedback(user_id, created) VALUES(?,?)", (u.id, int(time.time())), "id")
+    who = f"{u.full_name} (@{u.username or '-'}) id={u.id}"
+    kb = InlineKeyboardMarkup([[B("↩️ رد", f"fb:reply:{u.id}")]])
+    try:
+        await context.bot.send_message(ADMIN_ID, f"💬 ملاحظة #{fid}\nمن: {who}", reply_markup=kb)
+        await context.bot.copy_message(ADMIN_ID, msg.chat_id, msg.message_id)
+    except Exception:
+        log.exception("feedback forward failed")
+        _db("DELETE FROM feedback WHERE id=?", (fid,))
+        await msg.reply_text(tr(L(u.id), "err_generic"))
+        return
+    reset_state(context)
+    await msg.reply_text("✅ وصلت ملاحظتك، شكراً لك!\n✅ Thanks, your feedback was sent.", reply_markup=kb_home(u.id))
+
+
+# ───────────────────────── 3) error log ─────────────────────────
+_alerted = {}  # alert key -> last time sent (the same error alerts you at most every 30 minutes)
+
+
+async def report_error(bot, place, tb_text, uid=None, alert=True):
+    """Stores the error (last 200 kept) and sends the admin a short alert. Never raises."""
+    try:
+        lines = [x for x in (tb_text or "").strip().splitlines() if x.strip()]
+        summary = (lines[-1] if lines else "unknown")[:300]
+        _db("INSERT INTO errors(ts, place, user_id, summary, tb) VALUES(?,?,?,?,?)",
+            (int(time.time()), place, uid, summary, (tb_text or "")[-3000:]))
+        _db("DELETE FROM errors WHERE id <= (SELECT MAX(id) FROM errors) - 200")
+        if not (alert and ADMIN_ID):
+            return
+        key, now = f"{place}|{summary}", time.time()
+        if now - _alerted.get(key, 0) < 1800:
+            return
+        _alerted[key] = now
+        await bot.send_message(ADMIN_ID, f"⚠️ خطأ في: {place}\n👤 المستخدم: {uid or '-'}\n{summary}\n\n"
+                                         "(الأخطاء الأخيرة: /errors)")
+    except Exception:
+        log.exception("report_error failed")
+
+
+async def errors_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id != ADMIN_ID:
+        return
+    if context.args and context.args[0].lower() == "clear":
+        _db("DELETE FROM errors")
+        await update.message.reply_text("🧹 تم مسح سجل الأخطاء.")
+        return
+    rows = _db("SELECT ts, place, user_id, summary FROM errors ORDER BY id DESC LIMIT 10", (), "all") or []
+    if not rows:
+        await update.message.reply_text("✅ لا توجد أخطاء مسجلة.")
+        return
+    n24 = (_db("SELECT COUNT(*) FROM errors WHERE ts>=?", (int(time.time()) - 86400,), "one") or [0])[0]
+    items = [f"{fmt_ts(ts)} | {place} | {uid or '-'}\n{summary[:150]}" for ts, place, uid, summary in rows]
+    await update.message.reply_text(f"🛠 آخر الأخطاء (خلال 24 ساعة: {n24})\n\n" + "\n\n".join(items)
+                                    + "\n\n/errors clear لمسح السجل")
+
+
+# ───────────────────────── 4) VIP list ─────────────────────────
+async def _vip_name(bot, uid):
+    try:
+        c = await bot.get_chat(uid)
+        name = c.full_name or c.first_name or "—"
+        return f"{name} (@{c.username})" if c.username else name
+    except Exception:
+        return "—"
+
+
+async def viplist_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id != ADMIN_ID:
+        return
+    now = int(time.time())
+    old = bool(context.args) and context.args[0].lower() in ("old", "expired")
+    if old:
+        rows = _db("SELECT user_id, until FROM passes WHERE until<=? ORDER BY until DESC LIMIT 15", (now,), "all") or []
+        out = ["⌛ آخر اشتراكات VIP المنتهية", ""]
+    else:
+        rows = _db("SELECT user_id, until FROM passes WHERE until>? ORDER BY until DESC LIMIT 40", (now,), "all") or []
+        total = (_db("SELECT COUNT(*) FROM passes WHERE until>?", (now,), "one") or [0])[0]
+        out = [f"👑 المشتركون الفعّالون ({total})", ""]
+    if not rows:
+        out.append("لا يوجد.\n")
+    for i, (uid, until) in enumerate(rows, 1):
+        name = await _vip_name(context.bot, uid)
+        left = until - now
+        if left > _FOREVER:
+            state = "♾ بلا حدود (كود المالك)"
+        elif left > 0:
+            state = f"ينتهي بعد {_fmt_dur(left)} ({fmt_ts(until)})"
+        else:
+            state = f"انتهى {fmt_ts(until)}"
+        out.append(f"{i}. {name}\n   🆔 {uid}\n   ⏳ {state}")
+        p = _db("SELECT amount, txn, method, created FROM payments WHERE user_id=? AND status='approved' "
+                "ORDER BY id DESC LIMIT 1", (uid,), "one")
+        if p:
+            how = "تلقائي" if p[2] == "auto" else "يدوي"
+            out.append(f"   💳 آخر دفعة: {(p[0] or 0):g} | عملية: {p[1]} | {how} | {fmt_ts(p[3])}")
+        else:
+            out.append("   💳 بدون دفعة مسجلة (تفعيل يدوي أو كود)")
+        out.append("")
+    tot = _db("SELECT COUNT(*), COALESCE(SUM(amount), 0) FROM payments WHERE status='approved'", (), "one") or (0, 0)
+    month = int(datetime.now(TZ).replace(day=1, hour=0, minute=0, second=0, microsecond=0).timestamp())
+    msum = (_db("SELECT COALESCE(SUM(amount), 0) FROM payments WHERE status='approved' AND created>=?",
+                (month,), "one") or [0])[0]
+    out.append(f"💰 إجمالي المدفوعات المقبولة: {tot[1]:g} ({tot[0]} عملية) | هذا الشهر: {msum:g}")
+    out.append("الأوامر: /addvip ID DAYS [AMOUNT] | /delvip ID | /viplist old")
+    text = "\n".join(out)
+    for i in range(0, len(text), 3800):
+        await update.message.reply_text(text[i:i + 3800])
+
+
+async def addvip_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id != ADMIN_ID:
+        return
+    try:
+        target = int(context.args[0])
+        days = float(context.args[1])
+        amount = float(context.args[2]) if len(context.args) > 2 else None
+        if not 0 < days <= 3650:
+            raise ValueError
+    except (IndexError, ValueError):
+        await update.message.reply_text("/addvip USER_ID DAYS [AMOUNT]\nمثال: /addvip 123456789 30 5000")
+        return
+    until = grant_pass(target, int(days * 24))
+    if amount is not None:  # record the payment so the income total stays correct
+        _db("INSERT INTO payments(user_id, txn, amount, status, created, method) VALUES(?,?,?,?,?,?)",
+            (target, f"admin-{int(time.time())}", amount, "approved", int(time.time()), "admin"))
+    try:
+        await context.bot.send_message(target, f"🎉 تم تفعيل الاستخدام بلا حدود لحسابك حتى {fmt_ts(until)}\n"
+                                               f"🎉 Unlimited use is on until {fmt_ts(until)}")
+    except Exception:
+        pass
+    await update.message.reply_text(f"✅ تم → {fmt_ts(until)}")
+
+
+async def delvip_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id != ADMIN_ID:
+        return
+    try:
+        target = int(context.args[0])
+    except (IndexError, ValueError):
+        await update.message.reply_text("/delvip USER_ID")
+        return
+    _db("DELETE FROM passes WHERE user_id=?", (target,))
+    await update.message.reply_text(f"🚫 أُلغي الاشتراك عن {target}")
+
+
+async def vip_warn_once(bot):
+    """Tells a VIP shortly before the pass ends (once per pass)."""
+    now = int(time.time())
+    _db("DELETE FROM vip_warned WHERE until<?", (now - 7 * 86400,))
+    rows = _db("SELECT user_id, until FROM passes WHERE until>? AND until<=?",
+               (now, now + VIP_WARN_HOURS * 3600), "all") or []
+    for uid, until in rows:
+        if _db("SELECT 1 FROM vip_warned WHERE user_id=? AND until=?", (uid, until), "one"):
+            continue
+        _db("INSERT OR IGNORE INTO vip_warned(user_id, until) VALUES(?,?)", (uid, until))
+        try:
+            await bot.send_message(uid, f"⏰ استخدامك بلا حدود ينتهي قريباً ({fmt_ts(until)}).\n"
+                                        f"⏰ Your unlimited use ends soon.", reply_markup=kb_limit(uid))
+        except Exception:
+            pass
+
+
+# ───────────────────────── 5) hosting check ─────────────────────────
+async def channel_status(bot):
+    """(ok, text): is the bot still an admin of the forced channel?"""
+    if not FORCE_CHANNEL:
+        return True, "الاشتراك الإجباري مُعطَّل"
+    try:
+        m = await bot.get_chat_member(FORCE_CHANNEL, bot.id)
+    except Exception as e:
+        return False, f"تعذّر فحص القناة: {e}"
+    if m.status not in (ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.OWNER):
+        return False, "البوت ليس مشرفاً في القناة، والاشتراك الإجباري لا يعمل!"
+    if getattr(m, "can_post_messages", None) is False:
+        return True, "مشرف في القناة لكن بدون صلاحية النشر (التلميح اليومي لن يُنشر)"
+    return True, "مشرف في القناة ✅"
+
+
+async def status_text(bot, title):
+    now = int(time.time())
+    ok, ch = await channel_status(bot)
+    free_mb = shutil.disk_usage(".").free // (1024 * 1024)
+    db_kb = os.path.getsize(DB_PATH) // 1024 if os.path.exists(DB_PATH) else 0
+
+    def n(sql, args=()):
+        r = _db(sql, args, "one")
+        return (r[0] or 0) if r else 0
+
+    keys = list(TOOLS.keys())
+    nxt = tool_label(keys[int(kv_get("tip_idx", "0") or 0) % len(keys)])
+    tip_line = f"💡 التلميح القادم: {nxt} (الساعة {TIP_HOUR}:00)" if TIP_CHAT else "💡 التلميح اليومي: معطّل"
+    return "\n".join([
+        title, "",
+        f"🕒 {fmt_ts(now)}",
+        f"⏱ مدة التشغيل: {_fmt_dur(now - START_TIME)}",
+        f"{'📢' if ok else '🚨'} القناة: {ch}",
+        f"💾 المساحة الحرة: {free_mb} MB | قاعدة البيانات: {db_kb} KB",
+        f"👥 المستخدمون: {n('SELECT COUNT(*) FROM users')} | نشطون اليوم: "
+        f"{n('SELECT COUNT(*) FROM users WHERE last_seen>=?', (_midnight_ts(),))}",
+        f"🛠 استخدامات الأدوات اليوم: {n('SELECT SUM(n) FROM events WHERE day=?', (today(),))}",
+        f"👑 VIP فعّال: {n('SELECT COUNT(*) FROM passes WHERE until>?', (now,))}",
+        f"⚠️ أخطاء آخر 24 ساعة: {n('SELECT COUNT(*) FROM errors WHERE ts>=?', (now - 86400,))}",
+        tip_line,
+    ])
+
+
+async def status_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id != ADMIN_ID:
+        return
+    await update.message.reply_text(await status_text(context.bot, "📟 حالة البوت"))
+
+
+async def watch_loop(bot):
+    """Every 5 min: remember that the bot is alive. Hourly: channel admin + disk check.
+    Every 30 min: VIP expiry warnings. Daily: 'bot is alive' message to the admin."""
+    last_hour = last_vip = 0.0
+    while True:
+        try:
+            now = time.time()
+            kv_set("alive", int(now))
+            if now - last_hour >= 3600:
+                last_hour = now
+                problems = []
+                ok, txt = await channel_status(bot)
+                if not ok:
+                    problems.append("📢 " + txt)
+                free_mb = shutil.disk_usage(".").free // (1024 * 1024)
+                if free_mb < 50:
+                    problems.append(f"💾 مساحة التخزين قليلة: {free_mb} MB")
+                if problems and ADMIN_ID:
+                    key = "|".join(problems)
+                    if now - _alerted.get(key, 0) > 6 * 3600:
+                        _alerted[key] = now
+                        await bot.send_message(ADMIN_ID, "🚨 تنبيه الاستضافة\n" + "\n".join(problems))
+            if now - last_vip >= 1800:
+                last_vip = now
+                await vip_warn_once(bot)
+            dt = datetime.now(TZ)
+            day = dt.strftime("%Y-%m-%d")
+            if ADMIN_ID and dt.hour >= HEARTBEAT_HOUR and kv_get("hb_day") != day:
+                kv_set("hb_day", day)
+                await bot.send_message(ADMIN_ID, await status_text(bot, "🟢 البوت شغال"))
+        except Exception:
+            log.exception("watch_loop failed")
+        await asyncio.sleep(300)
+
+
+# ───────────────────────── 6) daily tool tip ─────────────────────────
+def build_tip(bot_username, idx):
+    keys = list(TOOLS.keys())
+    k = keys[idx % len(keys)]
+    desc = TOOL_INFO.get(k, "")
+    try:
+        how = tr("ar", f"p_{k}")  # the same instructions the bot shows when the tool is opened
+    except Exception:
+        how = ""
+    text = f"💡 أداة اليوم\n\n🛠 {tool_label(k)}\n"
+    if desc:
+        text += f"\n{desc}\n"
+    if how:
+        text += f"\n📌 طريقة الاستخدام:\n{how}\n"
+    text += f"\n🤖 جرّبها الآن في البوت: @{bot_username}"
+    return text[:4000]
+
+
+def tip_kb(bot_username):
+    return InlineKeyboardMarkup([[InlineKeyboardButton("🤖 افتح البوت", url=f"https://t.me/{bot_username}")]])
+
+
+async def post_tip(bot, chat):
+    idx = int(kv_get("tip_idx", "0") or 0)
+    await bot.send_message(chat, build_tip(bot.username, idx), reply_markup=tip_kb(bot.username))
+    kv_set("tip_idx", idx + 1)
+    kv_set("tip_day", today())
+
+
+async def tip_loop(bot):
+    while True:
+        try:
+            dt = datetime.now(TZ)
+            if TIP_CHAT and dt.hour >= TIP_HOUR and kv_get("tip_day") != dt.strftime("%Y-%m-%d"):
+                await post_tip(bot, TIP_CHAT)
+        except Exception:
+            log.exception("tip_loop failed")
+            await report_error(bot, "daily tip", traceback.format_exc())
+            await asyncio.sleep(3300)  # retry in about an hour instead of every 5 minutes
+        await asyncio.sleep(300)
+
+
+async def tip_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Admin: preview the next tip here (does not post it and does not advance)."""
+    if update.effective_user.id != ADMIN_ID:
+        return
+    idx = int(kv_get("tip_idx", "0") or 0)
+    await update.message.reply_text(build_tip(context.bot.username, idx), reply_markup=tip_kb(context.bot.username))
+
+
+async def tippost_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Admin: post the next tip to the channel right now."""
+    if update.effective_user.id != ADMIN_ID:
+        return
+    if not TIP_CHAT:
+        await update.message.reply_text("التلميح اليومي معطّل (TIP_CHAT).")
+        return
+    try:
+        await post_tip(context.bot, TIP_CHAT)
+        await update.message.reply_text("✅ نُشر التلميح في القناة.")
+    except Exception as e:
+        await update.message.reply_text(f"⚠️ تعذّر النشر: {e}\nتأكد أن البوت مشرف في القناة وله صلاحية النشر.")
+
+
+# ───────────────────────── wiring ─────────────────────────
+async def start_extra_tasks(app):
+    bot = app.bot
+    try:
+        if ADMIN_ID:
+            last = int(kv_get("alive", "0") or 0)
+            now = int(time.time())
+            txt = f"✅ تم تشغيل البوت\n🕒 {fmt_ts(now)}"
+            if last and now - last > 600:
+                txt += f"\n⏱ كان متوقفاً نحو {_fmt_dur(now - last)} قبل هذا التشغيل"
+            await bot.send_message(ADMIN_ID, txt)
+    except Exception:
+        log.exception("startup notice failed")
+    for coro in (watch_loop(bot), tip_loop(bot)):
+        task = asyncio.create_task(coro)
+        _bg_tasks.add(task)
+        task.add_done_callback(_bg_tasks.discard)
+
+
+def register_extras(app):
+    init_extra_db()
+    app.add_handler(TypeHandler(Update, private_only), group=-3)  # ignore groups and channels
+    app.add_handler(CommandHandler("errors", errors_cmd))
+    app.add_handler(CommandHandler("viplist", viplist_cmd))
+    app.add_handler(CommandHandler("addvip", addvip_cmd))
+    app.add_handler(CommandHandler("delvip", delvip_cmd))
+    app.add_handler(CommandHandler("status", status_cmd))
+    app.add_handler(CommandHandler("tip", tip_cmd))
+    app.add_handler(CommandHandler("tippost", tippost_cmd))
+    app.add_handler(CallbackQueryHandler(on_extra_button, pattern=r"^fb:"))  # must come before on_button
+
+
 async def post_init(app):
+    await start_extra_tasks(app)
     if ADMIN_ID and BACKUP_HOURS > 0:
         task = asyncio.create_task(backup_loop(app.bot))
         _bg_tasks.add(task)
@@ -1073,6 +1573,12 @@ async def post_init(app):
 
 async def on_error(update, context: ContextTypes.DEFAULT_TYPE):
     log.error("Unhandled error", exc_info=context.error)
+    err = context.error
+    if err is not None:
+        eu = update.effective_user if isinstance(update, Update) else None
+        await report_error(context.bot, "on_error",
+                           "".join(traceback.format_exception(type(err), err, err.__traceback__)),
+                           eu.id if eu else None, alert=not isinstance(err, NetworkError))
 
 
 def main():
@@ -1094,6 +1600,7 @@ def main():
     app.add_handler(CommandHandler("invite", invite_cmd))
     app.add_handler(CommandHandler("stats", stats_cmd))
     app.add_handler(CommandHandler("backup", backup_cmd))
+    register_extras(app)
     app.add_handler(CallbackQueryHandler(on_button))
     app.add_handler(MessageHandler(filters.PHOTO | filters.Document.ALL | filters.VOICE | filters.AUDIO, on_media))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
