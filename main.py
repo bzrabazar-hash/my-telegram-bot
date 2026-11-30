@@ -1531,6 +1531,32 @@ async def tippost_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(f"⚠️ تعذّر النشر: {e}\nتأكد أن البوت مشرف في القناة وله صلاحية النشر.")
 
 
+# ───────────────────────── owner-only command menu ─────────────────────────
+from telegram import BotCommand, BotCommandScopeChat
+
+ADMIN_COMMANDS = [  # shown only in the owner's chat; the 👑 ones are owner commands
+    BotCommand("start", "القائمة الرئيسية"),
+    BotCommand("menu", "القائمة الرئيسية (مثل start)"),
+    BotCommand("quota", "رصيدي اليوم"),
+    BotCommand("invite", "دعوة الزملاء"),
+    BotCommand("lang", "تغيير اللغة"),
+    BotCommand("cancel", "إلغاء العملية الحالية"),
+    BotCommand("myid", "عرض رقم حسابي"),
+    BotCommand("vip", "تفعيل VIP برمز المالك: /vip الرمز"),
+    BotCommand("unvip", "إلغاء VIP برمز المالك: /unvip الرمز"),
+    BotCommand("status", "👑 حالة البوت والاستضافة والقناة"),
+    BotCommand("stats", "👑 إحصائيات المستخدمين والأدوات"),
+    BotCommand("backup", "👑 نسخة احتياطية الآن"),
+    BotCommand("errors", "👑 آخر الأخطاء (errors clear للمسح)"),
+    BotCommand("viplist", "👑 قائمة VIP والدخل (viplist old للمنتهين)"),
+    BotCommand("addvip", "👑 إضافة VIP: /addvip ID أيام [مبلغ]"),
+    BotCommand("delvip", "👑 إلغاء VIP: /delvip ID"),
+    BotCommand("grant", "👑 منح استخدام بلا حدود: /grant ID ساعات"),
+    BotCommand("tip", "👑 معاينة أداة اليوم القادمة"),
+    BotCommand("tippost", "👑 نشر أداة اليوم في القناة الآن"),
+]
+
+
 # ───────────────────────── wiring ─────────────────────────
 async def start_extra_tasks(app):
     bot = app.bot
@@ -1544,6 +1570,11 @@ async def start_extra_tasks(app):
             await bot.send_message(ADMIN_ID, txt)
     except Exception:
         log.exception("startup notice failed")
+    if ADMIN_ID:  # the full command menu appears only in the owner's chat
+        try:
+            await bot.set_my_commands(ADMIN_COMMANDS, scope=BotCommandScopeChat(ADMIN_ID))
+        except Exception:
+            log.exception("admin command menu failed")
     for coro in (watch_loop(bot), tip_loop(bot)):
         task = asyncio.create_task(coro)
         _bg_tasks.add(task)
