@@ -127,6 +127,27 @@ def L(uid):
     return get_lang(uid) or DEFAULT_LANG
 
 
+# ───────────────────────── new interface texts ─────────────────────────
+# Kept here so i18n.py does not need to change. Arabic for "ar", English for every other language.
+NEW_TEXT = {
+    "quota_bar": ("🎯 رصيدك اليوم: {bar}", "🎯 Today's balance: {bar}"),
+    "btn_clear": ("🗑 مسح الملفات", "🗑 Clear files"),
+    "btn_other_tool": ("🛠 أداة أخرى", "🛠 Another tool"),
+    "err_hint": ("↩️ أرسل ملفاً آخر أو أعد المحاولة، أو اختر أداة أخرى:",
+                 "↩️ Send another file or try again, or pick another tool:"),
+    "too_big_tip": ("💡 صغّر حجم الملف (قسّمه أو اضغطه من هاتفك) ثم أرسله من جديد.",
+                    "💡 Make the file smaller (split or compress it on your phone) and send it again."),
+    "right_tool": ("🔎 هذا الملف يناسب الأدوات التالية، اختر واحدة ثم أعد إرسال الملف:",
+                   "🔎 This file fits these tools. Pick one, then send the file again:"),
+    "files_cleared": ("🗑 تم مسح الملفات. أرسل الملفات من جديد.", "🗑 Files cleared. Send your files again."),
+}
+
+
+def nt(lg, key, **kw):
+    ar, en = NEW_TEXT[key]
+    return (ar if lg == "ar" else en).format(**kw)
+
+
 def today():
     return datetime.now(TZ).strftime("%Y-%m-%d")
 
@@ -180,10 +201,21 @@ def grant_pass(user_id, hours):
     return until
 
 
+STRIKE = "\u0336"  # combining long stroke: draws a line through the digit
+
+
+def quota_bar(uid):
+    """Free daily uses as numbers. Left: 1 2 3. After one use: 1 2 3̶. After all: 1̶ 2̶ 3̶."""
+    left = max(0, DAILY_LIMIT - used_today(uid))
+    if DAILY_LIMIT > 10:
+        return f"{left}/{DAILY_LIMIT}"
+    return "   ".join(str(i) if i <= left else f"{i}{STRIKE}" for i in range(1, DAILY_LIMIT + 1))
+
+
 def quota_text(uid):
     if has_pass(uid):
         return tr(L(uid), "quota_pass", until=fmt_ts(pass_until(uid)))
-    t = tr(L(uid), "quota_left", n=max(0, DAILY_LIMIT - used_today(uid)), limit=DAILY_LIMIT)
+    t = nt(L(uid), "quota_bar", bar=quota_bar(uid))
     b = get_bonus(uid)
     if b:
         t += f"\n🎁 استخدامات إضافية من الدعوات: {b}"
@@ -291,7 +323,26 @@ def kb_cancel(uid):
 
 def kb_run(uid, label_key):
     lg = L(uid)
-    return InlineKeyboardMarkup([[B(tr(lg, label_key), "run")], [B(tr(lg, "btn_cancel"), "cancel")]])
+    return InlineKeyboardMarkup([[B(tr(lg, label_key), "run")],
+                                 [B(nt(lg, "btn_clear"), "clearfiles"), B(tr(lg, "btn_cancel"), "cancel")]])
+
+
+def kb_error(uid):
+    """After an error: the student always has a next step."""
+    lg = L(uid)
+    return InlineKeyboardMarkup([[B(nt(lg, "btn_other_tool"), "menu:home"), B(tr(lg, "btn_cancel"), "cancel")]])
+
+
+def kb_right_tools(uid, kind, exclude=None):
+    """Buttons for the tools that accept this kind of file (None if there is no such tool)."""
+    lg = L(uid)
+    keys = [k for k, t in TOOLS.items()
+            if kind in t.get("accepts", ()) and k != exclude and (k in SCHOOL or k in UNI)][:4]
+    if not keys:
+        return None
+    rows = [[B(tr(lg, f"t_{k}"), f"tool:{k}") for k in keys[i:i + 2]] for i in range(0, len(keys), 2)]
+    rows.append([B(tr(lg, "btn_home"), "menu:home")])
+    return InlineKeyboardMarkup(rows)
 
 
 def kb_limit(uid):
@@ -322,14 +373,14 @@ def reset_state(context):
     context.user_data.clear()
 
 
-async def send_result(msg, typ, val):
+async def send_result(msg, typ, val, name=None):
     if typ == "text":
         for i in range(0, len(val), 4000):
             await msg.reply_text(val[i:i + 4000])
         return
     with open(val, "rb") as f:
         if typ == "file":
-            await msg.reply_document(f, filename=Path(val).name)
+            await msg.reply_document(f, filename=name or Path(val).name)
         elif typ == "audio":
             await msg.reply_audio(f, filename=Path(val).name)
         elif typ == "photo":
@@ -345,6 +396,38 @@ async def run_timer(bot, chat_id, minutes, lg):
         await bot.send_message(chat_id, tr(lg, "r_timer_done", m=minutes))
     except Exception:
         log.exception("timer notify failed")
+
+
+# (arabic, english) word added after the original file name, e.g. "lecture1_محوّل.docx"
+RESULT_SUFFIX = {
+    "pdf2word": ("محوّل", "converted"), "office2pdf": ("محوّل", "converted"), "img2pdf": ("PDF", "PDF"),
+    "compress": ("مضغوط", "compressed"), "imgconv": ("محوّل", "converted"), "merge": ("مدمج", "merged"),
+    "split": ("جزء", "part"),
+}
+_BAD_NAME = re.compile(r'[\\/:*?"<>|\r\n\t]+')
+
+
+def nice_name(ud, key, val, idx, total, lg):
+    """Original file name + a short word, instead of a generic name. None = keep the tool's own name."""
+    stem = _BAD_NAME.sub("_", ud.get("orig_stem") or "").strip(" ._")[:60]
+    if not stem:
+        return None
+    ar, en = RESULT_SUFFIX.get(key, ("محوّل", "converted"))
+    num = f"_{idx + 1}" if total > 1 else ""
+    return f"{stem}_{ar if lg == 'ar' else en}{num}{Path(val).suffix}"
+
+
+async def _chat_action_loop(bot, chat_id, action):
+    """Shows 'typing...' / 'sending a file...' at the top of the chat while a tool is working."""
+    try:
+        while True:
+            try:
+                await bot.send_chat_action(chat_id, action)
+            except Exception:
+                pass
+            await asyncio.sleep(4)
+    except asyncio.CancelledError:
+        pass
 
 
 async def execute(msg, uid, context, extra=None):
@@ -380,21 +463,31 @@ async def execute(msg, uid, context, extra=None):
 
     ud["busy"] = True
     status = await msg.reply_text(tr(lg, "processing"))
+    action_task = asyncio.create_task(
+        _chat_action_loop(context.bot, msg.chat_id, "typing" if tool["mode"] == "text" else "upload_document"))
     ok = fatal = False
     try:
         files = [Path(p) for p in ud.get("files", [])]
         results = await asyncio.to_thread(tool["fn"], files, Path(ud["dir"]), extra, lg)
+        n_files = sum(1 for typ, _ in results if typ == "file")
+        i_file = 0
         for typ, val in results:
-            await send_result(msg, typ, val)
+            name = None
+            if typ == "file":
+                name = nice_name(ud, key, val, i_file, n_files, lg)
+                i_file += 1
+            await send_result(msg, typ, val, name)
         ok = True
     except UserError as e:
-        await msg.reply_text("⚠️ " + tr(lg, e.key, **e.kw))
+        await msg.reply_text("⚠️ " + tr(lg, e.key, **e.kw) + "\n\n" + nt(lg, "err_hint"),
+                             reply_markup=kb_error(uid))
     except Exception:
         log.exception("tool %s failed", key)
         await report_error(context.bot, f"tool:{key}", traceback.format_exc(), uid)
         fatal = True
         await msg.reply_text(tr(lg, "err_generic"))
     finally:
+        action_task.cancel()
         ud["busy"] = False
         try:
             await status.delete()
@@ -499,6 +592,23 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif data == "cancel":
         reset_state(context)
         await q.message.reply_text(tr(lg, "cancelled"), reply_markup=kb_home(uid))
+    elif data == "clearfiles":
+        ud = context.user_data
+        if not ud.get("tool"):
+            await q.message.reply_text(tr(lg, "pick_tool_first"), reply_markup=kb_home(uid))
+            return
+        for p in ud.get("files", []):
+            try:
+                Path(p).unlink()
+            except OSError:
+                pass
+        ud["files"] = []
+        ud.pop("count_msg", None)
+        ud.pop("orig_stem", None)
+        try:
+            await q.edit_message_text(nt(lg, "files_cleared"), reply_markup=kb_cancel(uid))
+        except Exception:
+            await q.message.reply_text(nt(lg, "files_cleared"), reply_markup=kb_cancel(uid))
     elif data == "run":
         await execute(q.message, uid, context)
     elif data.startswith("tool:"):
@@ -552,34 +662,69 @@ async def on_media(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if kind not in tool["accepts"]:
         need = " / ".join(tr(lg, f"k_{k}") for k in tool["accepts"])
-        await msg.reply_text(tr(lg, "wrong_type", need=need))
+        text = tr(lg, "wrong_type", need=need)
+        kb = kb_right_tools(uid, kind, exclude=key) if kind else None
+        if kb:
+            await msg.reply_text(text + "\n\n" + nt(lg, "right_tool"), reply_markup=kb)
+        else:
+            await msg.reply_text(text + "\n\n" + nt(lg, "err_hint"), reply_markup=kb_error(uid))
         return
     if obj.file_size and obj.file_size > MAX_MB * 1024 * 1024:
-        await msg.reply_text(tr(lg, "too_big", mb=MAX_MB))
+        await msg.reply_text(tr(lg, "too_big", mb=MAX_MB) + "\n\n" + nt(lg, "too_big_tip"),
+                             reply_markup=kb_error(uid))
         return
     if tool["mode"] == "multi" and len(ud["files"]) >= 20:
         await msg.reply_text(tr(lg, "max_files"))
         return
 
     safe = re.sub(r"[^\w.\-]", "_", Path(name).name)
-    path = Path(ud["dir"]) / f"{len(ud['files']):03d}_{safe}"
+    seq = ud["seq"] = ud.get("seq", 0) + 1  # unique even when several files arrive at the same moment
+    path = Path(ud["dir"]) / f"{seq:03d}_{safe}"
     try:
         tgfile = await obj.get_file()
         await tgfile.download_to_drive(str(path))
     except Exception:
         log.exception("download failed")
-        await msg.reply_text(tr(lg, "dl_fail"))
+        await msg.reply_text(tr(lg, "dl_fail") + "\n\n" + nt(lg, "err_hint"), reply_markup=kb_error(uid))
         return
 
+    # remember the original name (used to name the result file)
+    stem = Path(name).stem
+    meaningful = not stem.startswith("photo_") and stem not in ("voice", "audio", "file")
     if tool["mode"] == "multi":
-        ud["files"].append(str(path))
-        await msg.reply_text(tr(lg, "got_files", n=len(ud["files"])), reply_markup=kb_run(uid, tool["run"]))
+        if meaningful and "orig_stem" not in ud:
+            ud["orig_stem"] = stem
+    elif meaningful:
+        ud["orig_stem"] = stem
+    else:
+        ud.pop("orig_stem", None)
+
+    if tool["mode"] == "multi":
+        async with ud.setdefault("_lock", asyncio.Lock()):
+            ud["files"].append(str(path))
+            await show_file_count(context.bot, msg, uid, ud, tool)
     elif tool["mode"] == "file_then_text":
         ud["files"] = [str(path)]
         await msg.reply_text(tr(lg, f"a_{key}"), reply_markup=kb_cancel(uid))
     else:
         ud["files"] = [str(path)]
         await execute(msg, uid, context)
+
+
+async def show_file_count(bot, msg, uid, ud, tool):
+    """One counter message that is edited on every new file, instead of a new message per file."""
+    lg = L(uid)
+    text = tr(lg, "got_files", n=len(ud["files"]))
+    kb = kb_run(uid, tool["run"])
+    mid = ud.get("count_msg")
+    if mid:
+        try:
+            await bot.edit_message_text(text, chat_id=msg.chat_id, message_id=mid, reply_markup=kb)
+            return
+        except Exception:
+            pass  # the message was deleted or cannot be edited: send a fresh one
+    sent = await msg.reply_text(text, reply_markup=kb)
+    ud["count_msg"] = sent.message_id
 
 
 def obj_name(audio):
