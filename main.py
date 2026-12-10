@@ -378,13 +378,14 @@ async def send_result(msg, typ, val, name=None):
         for i in range(0, len(val), 4000):
             await msg.reply_text(val[i:i + 4000])
         return
+    cap = share_footer(msg)  # growth pack: small caption under files (none for VIPs)
     with open(val, "rb") as f:
         if typ == "file":
-            await msg.reply_document(f, filename=name or Path(val).name)
+            await msg.reply_document(f, filename=name or Path(val).name, caption=cap)
         elif typ == "audio":
-            await msg.reply_audio(f, filename=Path(val).name)
+            await msg.reply_audio(f, filename=Path(val).name, caption=cap)
         elif typ == "photo":
-            await msg.reply_photo(f)
+            await msg.reply_photo(f, caption=cap)
 
 
 _bg_tasks = set()
@@ -1702,6 +1703,377 @@ ADMIN_COMMANDS = [  # shown only in the owner's chat; the 👑 ones are owner co
 ]
 
 
+# ═════════════════════════════════════════════════════════════════════════════
+# GROWTH PACK (added): inline mode, share footer on files, source tracking,
+# join-reason text, win-back reminder, daily report, flood guard, and a message
+# to the owner for every new user (name, @username, id, source).
+# Optional env vars: FOOTER (0=off), FOOTER_TEXT, SUB_REASON, WINBACK_DAYS (0=off),
+#   REPORT_HOUR, NOTIFY_NEW (0=off), FLOOD_MAX (0=off), FLOOD_WINDOW, FLOOD_BLOCK
+# ═════════════════════════════════════════════════════════════════════════════
+from collections import deque
+
+from telegram import InlineQueryResultArticle, InputTextMessageContent
+from telegram.error import Forbidden, RetryAfter
+from telegram.ext import InlineQueryHandler
+
+FOOTER_ON = os.environ.get("FOOTER", "1") != "0"
+FOOTER_TEXT = os.environ.get("FOOTER_TEXT", "").strip()
+WINBACK_DAYS = _int_env("WINBACK_DAYS", 3)           # remind a student who has been away this many days (once)
+REPORT_HOUR = _int_env("REPORT_HOUR", 8)             # hour of the daily report about yesterday
+NOTIFY_NEW = os.environ.get("NOTIFY_NEW", "1") != "0"
+FLOOD_MAX = _int_env("FLOOD_MAX", 8)                 # texts/buttons allowed per FLOOD_WINDOW seconds
+FLOOD_WINDOW = _int_env("FLOOD_WINDOW", 10)
+FLOOD_BLOCK = _int_env("FLOOD_BLOCK", 30)            # seconds the user waits after going over the limit
+
+# 8) the reason for joining the channel (replaces the plain SUB_TEXT defined above)
+SUB_REASON = os.environ.get("SUB_REASON", "").strip() or \
+    "📢 في القناة: أداة جديدة تُشرح كل يوم، وإعلان بكل ميزة جديدة تُضاف للبوت."
+SUB_TEXT = ("🔒 خطوة واحدة قبل أن تبدأ: انضم إلى قناتنا (مجاناً) ثم اضغط «✅ تحققت».\n\n"
+            f"{SUB_REASON}\n\n"
+            "🔒 One quick step: join our channel (free), then tap “✅ Done”.")
+
+ADMIN_COMMANDS.extend([
+    BotCommand("sources", "👑 من أين جاء المستخدمون الجدد"),
+    BotCommand("report", "👑 تقرير أمس الآن"),
+])
+
+
+def init_growth_db():
+    _db("CREATE TABLE IF NOT EXISTS sources (user_id INTEGER PRIMARY KEY, src TEXT, ts INTEGER)")
+    _db("CREATE TABLE IF NOT EXISTS winback (user_id INTEGER PRIMARY KEY, ts INTEGER)")
+
+
+# ───────────────────────── 20) flood guard ─────────────────────────
+_flood = {}  # user_id -> {"a": times of texts/buttons, "f": times of files, "until": ..., "last": ...}
+
+
+async def flood_guard(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Runs first (group -6). A student who sends too many requests too fast waits FLOOD_BLOCK seconds.
+    Files have their own, much higher limit, because an album of images is one normal action."""
+    u, chat = update.effective_user, update.effective_chat
+    if FLOOD_MAX <= 0 or not u or u.is_bot or u.id == ADMIN_ID:
+        return
+    if chat is not None and chat.type != "private":
+        return
+    now = time.monotonic()
+    st = _flood.get(u.id)
+    if st is None:
+        if len(_flood) > 5000:  # forget people who have been quiet for 2 minutes
+            for k in [k for k, v in _flood.items() if now - v["last"] > 120]:
+                _flood.pop(k, None)
+        st = _flood[u.id] = {"a": deque(), "f": deque(), "until": 0.0, "last": now}
+    st["last"] = now
+    m = update.message
+    is_file = bool(m and (m.photo or m.document or m.voice or m.audio))
+    if now < st["until"]:
+        if update.callback_query:
+            try:
+                await update.callback_query.answer("⏳")
+            except Exception:
+                pass
+        raise ApplicationHandlerStop
+    dq, limit, window = ((st["f"], FLOOD_MAX * 4, FLOOD_WINDOW * 2) if is_file
+                         else (st["a"], FLOOD_MAX, FLOOD_WINDOW))
+    dq.append(now)
+    while dq and now - dq[0] > window:
+        dq.popleft()
+    if len(dq) > limit:
+        st["until"] = now + FLOOD_BLOCK
+        st["a"].clear()
+        st["f"].clear()
+        text = (f"⏳ طلبات كثيرة بسرعة. انتظر {FLOOD_BLOCK} ثانية ثم أعد المحاولة.\n"
+                f"⏳ Too many requests. Please wait {FLOOD_BLOCK} seconds.")
+        try:
+            if update.callback_query:
+                await update.callback_query.answer(text[:190], show_alert=True)
+            elif m:
+                await m.reply_text(text)
+        except Exception:
+            pass
+        raise ApplicationHandlerStop
+
+
+# ───────────────────────── new user: source + message to the owner ─────────────────────────
+_seen_new = set()
+_notify_q = None
+
+
+def _src_from_text(text):
+    """'/start src_facebook' -> ('facebook', None); '/start ref_123' -> ('invite', 123); plain /start -> ('direct', None)."""
+    parts = (text or "").split()
+    if len(parts) < 2 or not parts[0].startswith("/start"):
+        return "direct", None
+    p = parts[1]
+    if p.startswith("ref_"):
+        return "invite", (int(p[4:]) if p[4:].isdigit() else None)
+    p = re.sub(r"[^A-Za-z0-9_\-]", "", p)[:30]
+    if p.startswith("src_"):
+        p = p[4:]
+    return (p or "direct"), None
+
+
+async def growth_new_user(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Runs before the user is recorded (group -5): the first contact of a person with the bot."""
+    try:
+        u, chat = update.effective_user, update.effective_chat
+        if not u or u.is_bot or not chat or chat.type != "private" or u.id in _seen_new:
+            return
+        _seen_new.add(u.id)
+        if len(_seen_new) > 20000:
+            _seen_new.clear()
+        if _db("SELECT 1 FROM users WHERE user_id=?", (u.id,), "one") is not None:
+            return  # an old user, not a new one
+        m = update.message
+        src, inviter = _src_from_text(m.text if m and m.text else "")
+        _db("INSERT OR IGNORE INTO sources(user_id, src, ts) VALUES(?,?,?)", (u.id, src, int(time.time())))
+        if not (NOTIFY_NEW and ADMIN_ID and u.id != ADMIN_ID and _notify_q is not None):
+            return
+        name = " ".join(x for x in (u.first_name, u.last_name) if x) or "-"
+        uname = f"@{u.username}" if u.username else "لا يوجد"
+        total = (_db("SELECT COUNT(*) FROM users", (), "one") or [0])[0] + 1
+        where = f"دعوة من {inviter}" if inviter else src
+        try:
+            _notify_q.put_nowait(f"🆕 مستخدم جديد\n👤 الاسم: {name}\n🔗 المعرّف: {uname}\n🆔 ID: {u.id}\n"
+                                 f"📍 المصدر: {where}\n👥 عدد المستخدمين الآن: {total}")
+        except asyncio.QueueFull:
+            pass
+    except Exception:
+        log.exception("growth_new_user failed")
+
+
+async def notify_worker(bot):
+    """Sends the owner's new-user messages one by one (about 1 per second) so Telegram never blocks the bot."""
+    while True:
+        text = await _notify_q.get()
+        for _ in range(2):
+            try:
+                await bot.send_message(ADMIN_ID, text)
+                break
+            except RetryAfter as e:
+                ra = e.retry_after
+                await asyncio.sleep((ra.total_seconds() if hasattr(ra, "total_seconds") else float(ra)) + 1)
+            except Exception:
+                log.exception("new-user notice failed")
+                break
+        await asyncio.sleep(1.2)
+
+
+async def sources_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id != ADMIN_ID:
+        return
+    rows = _db("SELECT s.src, COUNT(*), SUM(EXISTS(SELECT 1 FROM usage u WHERE u.user_id=s.user_id)) "
+               "FROM sources s GROUP BY s.src ORDER BY 2 DESC LIMIT 15", (), "all") or []
+    uname = context.bot.username
+    if not rows:
+        await update.message.reply_text("لا توجد بيانات بعد. الأرقام تبدأ من يوم تحديث البوت.\n\n"
+                                        f"رابط لكل منصة:\nhttps://t.me/{uname}?start=src_facebook")
+        return
+    lines = [f"• {src}: {n} دخلوا | {k or 0} جرّبوا أداة" for src, n, k in rows]
+    await update.message.reply_text("📍 مصادر المستخدمين الجدد\n\n" + "\n".join(lines)
+                                    + f"\n\nلتتبع منصة جديدة استعمل رابطاً مثل:\nhttps://t.me/{uname}?start=src_tiktok")
+
+
+# ───────────────────────── 2) share footer under files ─────────────────────────
+def share_footer(msg):
+    """Small caption under files and audio: a free advertisement when the file is forwarded. VIPs do not get it."""
+    if not FOOTER_ON:
+        return None
+    try:
+        if has_pass(msg.chat_id):
+            return None
+        return FOOTER_TEXT or f"🤖 @{msg.get_bot().username} — أدوات الطلاب المجانية"
+    except Exception:
+        return None
+
+
+# ───────────────────────── 1) inline mode ─────────────────────────
+# Only free, instant text tools. Counted tools (files, translation...) stay inside the bot.
+INLINE_TOOLS = {
+    "calc": "calc", "حاسبة": "calc", "احسب": "calc",
+    "units": "units", "وحدات": "units", "حول": "units",
+    "quad": "quad", "معادلة": "quad",
+    "nums": "nums", "ارقام": "nums", "أرقام": "nums",
+    "words": "wordcount", "كلمات": "wordcount",
+    "gpa": "gpa", "معدل": "gpa",
+}
+INLINE_HELP = [
+    ("🧮 حاسبة", "calc 12*(3+4)"),
+    ("📏 تحويل وحدات", "units 5 km to m"),
+    ("📐 معادلة تربيعية", "quad 1 -5 6"),
+    ("🔢 عدد الكلمات", "words اكتب نصك هنا"),
+    ("🎓 المعدل التراكمي", "gpa"),
+]
+
+
+def _inline_run(key, text):
+    """Runs one free text tool. Returns its text or None. Blocking: call it with asyncio.to_thread."""
+    tool = TOOLS.get(key)
+    if not tool or tool.get("counted") or tool.get("mode") != "text" or not tool.get("fn"):
+        return None
+    d = Path(tempfile.mkdtemp(prefix="inl_"))
+    try:
+        res = tool["fn"]([], d, text, "ar")
+        out = "\n".join(v for typ, v in res if typ == "text")
+        return out[:3500] or None
+    except Exception:
+        return None
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+async def on_inline(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    iq = update.inline_query
+    if iq is None:
+        return
+    uname = context.bot.username
+    link = f"https://t.me/{uname}"
+    kb = InlineKeyboardMarkup([[InlineKeyboardButton("🤖 افتح البوت", url=link)]])
+    ad = InputTextMessageContent(f"🎓 أدوات مجانية للطلاب: تحويل الملفات، حاسبة، ترجمة وأكثر\n👉 {link}")
+    try:
+        if FORCE_CHANNEL and iq.from_user.id != ADMIN_ID and not await is_subscribed(context.bot, iq.from_user.id):
+            res = [InlineQueryResultArticle(
+                id="join", title="🔒 انضم إلى القناة أولاً", description="ثم استعمل الأدوات من أي محادثة",
+                input_message_content=InputTextMessageContent(f"📢 انضم إلى قناتنا لتفعيل الأدوات:\n{FORCE_URL}"))]
+            await iq.answer(res, cache_time=5, is_personal=True)
+            return
+        q = (iq.query or "").strip()
+        key = arg = None
+        if q:
+            first, _, rest = q.partition(" ")
+            if first.lower() in INLINE_TOOLS:
+                key, arg = INLINE_TOOLS[first.lower()], rest.strip()
+            elif re.fullmatch(r"[\d\s+\-*/^().,%×÷]+", q.translate(DIGITS)):
+                key, arg = "calc", q
+        results = []
+        if key and arg:
+            out = await asyncio.to_thread(_inline_run, key, arg)
+            if out:
+                results.append(InlineQueryResultArticle(
+                    id=hashlib.md5(f"{key}|{arg}".encode("utf-8")).hexdigest(),
+                    title=out.splitlines()[0][:60], description="اضغط لإرسال النتيجة",
+                    input_message_content=InputTextMessageContent(f"🔹 {arg}\n{out}\n\n🤖 @{uname}"),
+                    reply_markup=kb))
+        if not results:
+            for i, (title, example) in enumerate(INLINE_HELP):
+                results.append(InlineQueryResultArticle(
+                    id=f"help{i}", title=title, description=f"اكتب: {example}",
+                    input_message_content=ad, reply_markup=kb))
+        await iq.answer(results, cache_time=10, is_personal=True)
+    except Exception:
+        log.exception("inline query failed")
+
+
+# ───────────────────────── 10) win-back reminder ─────────────────────────
+async def winback_once(bot):
+    """Reminds each student ONCE after WINBACK_DAYS away (only those away 3-14 days; at most 30 per hour)."""
+    if WINBACK_DAYS <= 0:
+        return
+    if not 10 <= datetime.now(TZ).hour < 21:  # never at night
+        return
+    now = int(time.time())
+    rows = _db("SELECT user_id FROM users WHERE last_seen IS NOT NULL AND last_seen<? AND last_seen>? "
+               "AND user_id NOT IN (SELECT user_id FROM winback) ORDER BY last_seen DESC LIMIT 30",
+               (now - WINBACK_DAYS * 86400, now - max(WINBACK_DAYS + 1, 14) * 86400), "all") or []
+    for (uid,) in rows:
+        _db("INSERT OR IGNORE INTO winback(user_id, ts) VALUES(?,?)", (uid, now))  # first, so it can never repeat
+        lg = L(uid)
+        if lg == "ar":
+            text = f"👋 اشتقنا لك! رصيدك اليوم جاهز.\n{quota_text(uid)}\n\n💡 جرّب أداة جديدة أو أكمل مذاكرتك."
+        else:
+            text = f"👋 We miss you! Your balance for today is ready.\n{quota_text(uid)}"
+        try:
+            await bot.send_message(uid, text, reply_markup=kb_home(uid))
+        except Forbidden:
+            pass  # the student blocked the bot
+        except Exception:
+            log.exception("win-back failed for %s", uid)
+        await asyncio.sleep(0.5)
+
+
+async def winback_loop(bot):
+    await asyncio.sleep(120)
+    while True:
+        try:
+            await winback_once(bot)
+        except Exception:
+            log.exception("winback_loop failed")
+        await asyncio.sleep(3600)
+
+
+# ───────────────────────── 18) daily report about yesterday ─────────────────────────
+def report_text():
+    mid = _midnight_ts()
+    y0, y1 = mid - 86400, mid
+    yday = (datetime.now(TZ) - timedelta(days=1)).strftime("%Y-%m-%d")
+
+    def n(sql, args=()):
+        r = _db(sql, args, "one")
+        return (r[0] or 0) if r else 0
+
+    new = n("SELECT COUNT(*) FROM users WHERE joined>=? AND joined<?", (y0, y1))
+    new_used = n("SELECT COUNT(*) FROM users u WHERE u.joined>=? AND u.joined<? "
+                 "AND EXISTS(SELECT 1 FROM usage x WHERE x.user_id=u.user_id)", (y0, y1))
+    invited = n("SELECT COUNT(*) FROM users WHERE referrer IS NOT NULL AND joined>=? AND joined<?", (y0, y1))
+    used = n("SELECT COUNT(*) FROM usage WHERE day=?", (yday,))
+    uses = n("SELECT SUM(n) FROM events WHERE day=?", (yday,))
+    top = _db("SELECT tool, n FROM events WHERE day=? ORDER BY n DESC LIMIT 3", (yday,), "all") or []
+    top_line = " | ".join(f"{tool_label(t)}: {c}" for t, c in top) or "—"
+    pay_n = n("SELECT COUNT(*) FROM payments WHERE status='approved' AND created>=? AND created<?", (y0, y1))
+    pay_sum = n("SELECT SUM(amount) FROM payments WHERE status='approved' AND created>=? AND created<?", (y0, y1))
+    pending = n("SELECT COUNT(*) FROM payments WHERE status='pending'")
+    src = _db("SELECT src, COUNT(*) FROM sources WHERE ts>=? AND ts<? GROUP BY src ORDER BY 2 DESC LIMIT 4",
+              (y0, y1), "all") or []
+    src_line = " | ".join(f"{s}: {c}" for s, c in src) or "—"
+    errs = n("SELECT COUNT(*) FROM errors WHERE ts>=?", (int(time.time()) - 86400,))
+    return (f"📋 تقرير أمس ({yday})\n\n"
+            f"🆕 مستخدمون جدد: {new} (جرّب أداة منهم: {new_used}) | عبر الدعوات: {invited}\n"
+            f"📍 المصادر: {src_line}\n"
+            f"🟢 استخدموا أدوات محسوبة: {used} | عدد الاستخدامات: {uses}\n"
+            f"🏆 الأكثر: {top_line}\n"
+            f"💰 مدفوعات مقبولة: {pay_n} (المبلغ: {pay_sum:g}) | بانتظار المراجعة: {pending}\n"
+            f"👥 إجمالي المستخدمين: {n('SELECT COUNT(*) FROM users')}\n"
+            f"⚠️ أخطاء آخر 24 ساعة: {errs}\n\n"
+            "ملاحظة: «استخدموا أدوات» تعدّ من استعملوا رصيدهم اليومي فقط، فهي تقريبية.")
+
+
+async def report_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id != ADMIN_ID:
+        return
+    await update.message.reply_text(report_text())
+
+
+async def report_loop(bot):
+    while True:
+        try:
+            dt = datetime.now(TZ)
+            day = dt.strftime("%Y-%m-%d")
+            if ADMIN_ID and dt.hour >= REPORT_HOUR and kv_get("report_day") != day:
+                kv_set("report_day", day)
+                await bot.send_message(ADMIN_ID, report_text())
+        except Exception:
+            log.exception("report_loop failed")
+        await asyncio.sleep(600)
+
+
+# ───────────────────────── growth pack wiring ─────────────────────────
+def register_growth(app):
+    init_growth_db()
+    app.add_handler(TypeHandler(Update, flood_guard), group=-6)       # flood guard, first of all
+    app.add_handler(TypeHandler(Update, growth_new_user), group=-5)   # new user: source + owner message
+    app.add_handler(InlineQueryHandler(on_inline))
+    app.add_handler(CommandHandler("sources", sources_cmd))
+    app.add_handler(CommandHandler("report", report_cmd))
+
+
+async def start_growth_tasks(app):
+    global _notify_q
+    _notify_q = asyncio.Queue(maxsize=500)
+    for coro in (notify_worker(app.bot), winback_loop(app.bot), report_loop(app.bot)):
+        task = asyncio.create_task(coro)
+        _bg_tasks.add(task)
+        task.add_done_callback(_bg_tasks.discard)
+
+
 # ───────────────────────── wiring ─────────────────────────
 async def start_extra_tasks(app):
     bot = app.bot
@@ -1741,6 +2113,7 @@ def register_extras(app):
 
 async def post_init(app):
     await start_extra_tasks(app)
+    await start_growth_tasks(app)
     if ADMIN_ID and BACKUP_HOURS > 0:
         task = asyncio.create_task(backup_loop(app.bot))
         _bg_tasks.add(task)
@@ -1776,6 +2149,7 @@ def main():
     app.add_handler(CommandHandler("invite", invite_cmd))
     app.add_handler(CommandHandler("stats", stats_cmd))
     app.add_handler(CommandHandler("backup", backup_cmd))
+    register_growth(app)
     register_extras(app)
     app.add_handler(CallbackQueryHandler(on_button))
     app.add_handler(MessageHandler(filters.PHOTO | filters.Document.ALL | filters.VOICE | filters.AUDIO, on_media))
