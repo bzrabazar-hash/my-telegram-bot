@@ -151,7 +151,7 @@ async def ask(system, text, json_mode=False):
                 if r.status_code == 200:
                     try:
                         return _extract(r.json())
-                    except AgencyError as e:
+                    except (AgencyError, ValueError) as e:
                         last = f"{model}: {e}"
                         break
                 if r.status_code == 429 and attempt < 2:
@@ -173,18 +173,29 @@ def clean(text):
     return re.sub(r"\n{3,}", "\n\n", "\n".join(out)).strip()
 
 
+def _load_json(raw):
+    raw = re.sub(r"^```(?:json)?|```$", "", raw.strip(), flags=re.M).strip()
+    candidates = [raw]
+    m = re.search(r"[\{\[].*[\}\]]", raw, re.S)
+    if m:
+        candidates.append(m.group(0))
+    for c in candidates:
+        try:
+            return json.loads(c)
+        except ValueError:
+            continue
+    raise AgencyError("مدير الفيديو لم يرجع ملف مشاهد صالحاً: " + raw[:120])
+
+
 def parse_video(raw, brand, voice=""):
-    raw = raw.strip()
-    raw = re.sub(r"^```(?:json)?|```$", "", raw, flags=re.M).strip()
-    try:
-        data = json.loads(raw)
-    except ValueError:
-        m = re.search(r"\{.*\}", raw, re.S)
-        if not m:
-            raise AgencyError("مدير الفيديو لم يرجع ملف مشاهد صالحاً")
-        data = json.loads(m.group(0))
+    data = _load_json(raw)
+    if isinstance(data, list):
+        data = {"scenes": data}
+    items = data.get("scenes") if isinstance(data, dict) else None
+    if not isinstance(items, list):
+        raise AgencyError("ملف المشاهد بلا قائمة مشاهد: " + str(raw)[:120])
     scenes = []
-    for s in (data.get("scenes") or [])[:6]:
+    for s in items[:6]:
         if not isinstance(s, dict) or not str(s.get("text", "")).strip():
             continue
         bg = str(s.get("bg", ""))
@@ -401,10 +412,11 @@ async def execute(msg, context, request, edit_text=None):
         except AgencyError as e:
             st["stage"] = "request" if edit_text is None else "done"
             await msg.reply_text(f"⚠️ توقف العمل: {e}")
-        except Exception:
+        except Exception as e:
             log.exception("agency failed")
             st["stage"] = "request" if edit_text is None else "done"
-            await msg.reply_text("⚠️ حدث خطأ غير متوقع أثناء العمل. جرّب مرة أخرى، وأرسل لي /errors إن تكرر.")
+            await msg.reply_text(f"⚠️ خطأ غير متوقع: {type(e).__name__}: {str(e)[:200]}\n"
+                                 "أرسل هذه الرسالة لمن يساعدك في تعديل الكود.")
 
 
 # ───────────────────────── Telegram handlers ─────────────────────────
