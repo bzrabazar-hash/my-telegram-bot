@@ -2151,6 +2151,8 @@ def main():
     app.add_handler(CommandHandler("backup", backup_cmd))
     register_growth(app)
     register_extras(app)
+    import agency
+    agency.register(app, ADMIN_ID, DB_PATH)
     app.add_handler(CallbackQueryHandler(on_button))
     app.add_handler(MessageHandler(filters.PHOTO | filters.Document.ALL | filters.VOICE | filters.AUDIO, on_media))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
