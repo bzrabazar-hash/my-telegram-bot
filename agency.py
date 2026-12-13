@@ -355,6 +355,31 @@ def kb():
     return InlineKeyboardMarkup(rows)
 
 
+THEME_CHOICES = [("ocean", "🌊 محيط"), ("sunset", "🌅 غروب"), ("forest", "🌲 غابة"), ("royal", "👑 ملكي"),
+                 ("night", "🌙 ليلي"), ("rose", "🌸 وردي"), ("gold", "✨ ذهبي"), ("light", "⚪ فاتح")]
+STYLE_CHOICES = [("gradient", "متدرج"), ("diagonal", "قطري"), ("radial", "دائري"),
+                 ("dots", "نقاط"), ("grid", "شبكة"), ("solid", "سادة")]
+
+
+def _rows(pairs, prefix, per_row=2):
+    btns = [InlineKeyboardButton(label, callback_data=f"ag:{prefix}:{key}") for key, label in pairs]
+    return [btns[i:i + per_row] for i in range(0, len(btns), per_row)]
+
+
+def theme_kb():
+    rows = _rows(THEME_CHOICES, "th")
+    rows.append([InlineKeyboardButton("🎨 ألوان الفريق (بدون تغيير)", callback_data="ag:th:auto")])
+    rows.append([InlineKeyboardButton("❌ إلغاء", callback_data="ag:cancel")])
+    return InlineKeyboardMarkup(rows)
+
+
+def style_kb():
+    rows = _rows(STYLE_CHOICES, "st", per_row=3)
+    rows.append([InlineKeyboardButton("تلقائي", callback_data="ag:st:auto")])
+    rows.append([InlineKeyboardButton("❌ إلغاء", callback_data="ag:cancel")])
+    return InlineKeyboardMarkup(rows)
+
+
 def kb_cancel():
     return InlineKeyboardMarkup([[InlineKeyboardButton("❌ إلغاء", callback_data="ag:cancel")]])
 
@@ -513,8 +538,22 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await q.message.reply_text("✏️ اكتب ما تريد تغييره، وسيعيد العمل القسم المعني فقط ثم تمر المواد على المراجعات.",
                                    reply_markup=kb_cancel())
     elif action == "video":
+        await q.answer()
+        await q.message.reply_text("🎨 اختر ألوان خلفية الفيديو:", reply_markup=theme_kb())
+    elif action.startswith("th:"):
+        val = action[3:]
+        st["theme"] = val if val in dict(THEME_CHOICES) else None
+        await q.answer()
+        await q.message.reply_text("🖼️ واختر نمط الخلفية:", reply_markup=style_kb())
+    elif action.startswith("st:"):
+        val = action[3:]
+        job = dict(st["video"])
+        if st.get("theme"):
+            job["theme"] = st["theme"]
+        if val in dict(STYLE_CHOICES):
+            job["style"] = val
         try:
-            await dispatch_video(st["video"], update.effective_user.id)
+            await dispatch_video(job, update.effective_user.id)
             await q.answer("أُرسل الطلب")
             await q.message.reply_text("🎬 بدأ تصيير الفيديو، يصلك هنا خلال دقيقة إلى ثلاث دقائق.")
         except AgencyError as e:
