@@ -83,8 +83,10 @@ VIDEO_PROMPT = COMMON + """
 أنت مدير قسم الفيديو، وفريقك: كاتب السيناريو ومعدّ النص المنطوق.
 اكتب فيديو إعلانياً عمودياً قصيراً من 4 إلى 6 مشاهد (نحو 20 إلى 30 ثانية).
 أرجع JSON فقط بهذا الشكل بلا أي كلام آخر:
-{"scenes":[{"text":"النص على الشاشة (حتى 10 كلمات)","narration":"النص المنطوق بجملة طبيعية، مع تشكيل خفيف للكلمات الصعبة","bg":"#1b3a5c"}]}
-اختر لكل مشهد لوناً داكناً مناسباً للنشاط في bg. المشهد الأول يشدّ الانتباه والأخير فيه دعوة للتواصل."""
+{"scenes":[{"text":"النص على الشاشة (حتى 10 كلمات)","narration":"النص المنطوق بجملة طبيعية، مع تشكيل خفيف للكلمات الصعبة","bg":"#1b3a5c","badge":"اختياري"}]}
+اختر لكل مشهد لوناً داكناً مناسباً للنشاط في bg. المشهد الأول يشدّ الانتباه في أول ثلاث ثوانٍ.
+badge شارة قصيرة (حتى 3 كلمات): استخدمها فقط إن ذكر طلب العميل عرضاً أو سعراً أو ميزة بنصها الصريح وانسخها كما وردت، وإلا احذف الحقل كلياً.
+لا تكتب مشهداً ختامياً فيه أرقام تواصل أو عنوان، فالنظام يضيفه من بيانات العميل الحقيقية."""
 
 REVIEW_PROMPT = COMMON + """
 أنت مدير قسم المراجعات، وفريقك: مراجع لغوي، مراجع الادعاءات، مراجع المنصات والحقوق.
@@ -202,7 +204,11 @@ def parse_video(raw, brand, voice=""):
         if not re.fullmatch(r"#[0-9a-fA-F]{6}", bg):
             bg = "#1b3a5c"
         text = str(s["text"]).strip()
-        scenes.append({"text": text, "narration": str(s.get("narration") or text).strip(), "bg": bg})
+        scene = {"text": text, "narration": str(s.get("narration") or text).strip(), "bg": bg}
+        badge = str(s.get("badge") or "").strip()[:24]
+        if badge:
+            scene["badge"] = badge
+        scenes.append(scene)
     if not scenes:
         raise AgencyError("ملف المشاهد فارغ")
     job = {"brand": brand or "", "scenes": scenes}
@@ -214,7 +220,8 @@ def parse_video(raw, brand, voice=""):
 def video_text(job):
     lines = []
     for i, s in enumerate(job["scenes"], 1):
-        lines.append(f"{i}) على الشاشة: {s['text']}\n   المنطوق: {s['narration']}")
+        badge = f"\n   الشارة: {s['badge']}" if s.get("badge") else ""
+        lines.append(f"{i}) على الشاشة: {s['text']}\n   المنطوق: {s['narration']}{badge}")
     return "\n".join(lines)
 
 
@@ -268,6 +275,27 @@ def _db(sql, args=(), one=False):
 
 def init_db():
     _db("CREATE TABLE IF NOT EXISTS agency_clients (name TEXT PRIMARY KEY, brief TEXT, updated INTEGER)")
+    try:
+        _db("ALTER TABLE agency_clients ADD COLUMN profile TEXT")
+    except sqlite3.OperationalError:
+        pass   # column already there
+
+
+def get_profile(name):
+    if not name:
+        return {}
+    r = _db("SELECT profile FROM agency_clients WHERE name=?", (name,), one=True)
+    try:
+        data = json.loads(r[0]) if r and r[0] else {}
+    except ValueError:
+        data = {}
+    return data if isinstance(data, dict) else {}
+
+
+def save_profile(name, profile):
+    _db("INSERT INTO agency_clients(name, brief, updated, profile) VALUES(?,?,?,?) "
+        "ON CONFLICT(name) DO UPDATE SET profile=excluded.profile, updated=excluded.updated",
+        (name, "", int(time.time()), json.dumps(profile, ensure_ascii=False)))
 
 
 def get_client(name):
@@ -444,6 +472,83 @@ async def execute(msg, context, request, edit_text=None):
                                  "أرسل هذه الرسالة لمن يساعدك في تعديل الكود.")
 
 
+# ───────────────────────── managers you can talk to directly ─────────────────────────
+MANAGERS = {
+    "gm": ("👔 المدير العام",
+           COMMON + "\nأنت المدير العام لشركة الدعاية. تتحدث مباشرة مع مالك الشركة: تجيب عن أسئلته، تقترح خططاً، "
+                    "وتوضح ما يفعله كل قسم. اجعل ردك موجزاً (حتى 12 سطراً) وعملياً."),
+    "ads": ("📣 مدير الدعاية والإعلان",
+            COMMON + "\nأنت مدير قسم الدعاية والإعلان وفريقك كاتب الشعارات وكاتب النصوص ومصمم الأفكار البصرية. "
+                     "تتحدث مباشرة مع المالك وتنفّذ ما يطلبه: شعارات، نصوص إعلانية، أفكار تصاميم."),
+    "mkt": ("🎯 مدير التسويق",
+            COMMON + "\nأنت مدير قسم التسويق وفريقك محلل الجمهور ومخطط المحتوى وكاتب المنشورات. "
+                     "تتحدث مباشرة مع المالك: تحليل جمهور، خطط محتوى، منشورات."),
+    "vid": ("🎬 مدير الفيديو",
+            COMMON + "\nأنت مدير قسم الفيديو وفريقك كاتب السيناريو ومعدّ النص المنطوق. تتحدث مباشرة مع المالك وتكتب "
+                     "أفكار وسيناريوهات فيديو إعلاني قصير: المشاهد، النص على الشاشة، والنص المنطوق."),
+    "pub": ("📅 مدير النشر",
+            COMMON + "\nأنت مدير قسم النشر وفريقك منسّق الصيغ ومجدول التوقيت وكاتب الوسوم. تتحدث مباشرة مع المالك: "
+                     "المنصات المناسبة، التوقيت، الصيغة والوسوم."),
+    "rev": ("🔎 مدير المراجعات",
+            COMMON + "\nأنت مدير قسم المراجعات. يعطيك المالك نصاً أو فكرة وتفحصها: أخطاء لغوية، ادعاءات غير مثبتة، "
+                     "حقوق الصور والموسيقى، سياسات المنصات. اذكر المشكلة والتعديل المقترح."),
+    "sec": ("🗂️ السكرتير",
+            COMMON + "\nأنت السكرتير الشخصي لمالك الشركة: تلخص ملفات العملاء والحملات، وترتب المهام والمتابعات، "
+                     "وتنبّه إلى المعلومات الناقصة. لا تؤلف بيانات غير موجودة."),
+}
+MANAGER_COMMANDS = {"gm": "gm", "ads": "ads", "mkt": "mkt", "vid": "vid", "pub": "pub", "rev": "rev", "sec": "sec"}
+
+VOICE_CHOICES = [("sh", "ar-SA-HamedNeural", "🇸🇦 رجل"), ("sz", "ar-SA-ZariyahNeural", "🇸🇦 امرأة"),
+                 ("eh", "ar-EG-ShakirNeural", "🇪🇬 رجل"), ("es", "ar-EG-SalmaNeural", "🇪🇬 امرأة"),
+                 ("uh", "ar-AE-HamdanNeural", "🇦🇪 رجل"), ("uf", "ar-AE-FatimaNeural", "🇦🇪 امرأة")]
+SIZE_CHOICES = [("916", ["9:16"], "عمودي 9:16"), ("11", ["1:1"], "مربع 1:1"), ("45", ["4:5"], "4:5"),
+                ("all", ["9:16", "1:1", "4:5"], "كل المقاسات")]
+MAX_MEDIA = 12
+MAX_FILE = 19_000_000        # bots can download files up to 20 MB
+
+
+def btn(label, data):
+    return InlineKeyboardButton(label, callback_data=data)
+
+
+def panel_kb():
+    return InlineKeyboardMarkup([
+        [btn("📝 حملة جديدة", "ag:new"), btn("👔 المديرون", "ag:mgrs")],
+        [btn("📎 صور ومقاطع", "ag:media"), btn("🏷️ الشعار", "ag:logo")],
+        [btn("📞 بيانات التواصل", "ag:contact"), btn("📂 ملف العميل", "ag:file")],
+        [btn("❌ إغلاق", "ag:cancel")]])
+
+
+def managers_kb():
+    items = [btn(label, f"ag:m:{key}") for key, (label, _) in MANAGERS.items()]
+    rows = [items[i:i + 2] for i in range(0, len(items), 2)]
+    rows.append([btn("↩️ اللوحة", "ag:panel")])
+    return InlineKeyboardMarkup(rows)
+
+
+def chat_kb(key):
+    rows = [[btn("↩️ المديرون", "ag:mgrs"), btn("🚪 اللوحة", "ag:panel")]]
+    if key == "vid":
+        rows.insert(0, [btn("🎬 حوّل آخر رد إلى فيديو", "ag:mv")])
+    return InlineKeyboardMarkup(rows)
+
+
+def voice_kb():
+    rows = _rows([(k, label) for k, _, label in VOICE_CHOICES], "vo", per_row=2)
+    rows.append([btn("الافتراضي", "ag:vo:auto"), btn("❌ إلغاء", "ag:cancel")])
+    return InlineKeyboardMarkup(rows)
+
+
+def size_kb():
+    rows = _rows([(k, label) for k, _, label in SIZE_CHOICES], "sz", per_row=2)
+    rows.append([btn("❌ إلغاء", "ag:cancel")])
+    return InlineKeyboardMarkup(rows)
+
+
+def media_kb():
+    return InlineKeyboardMarkup([[btn("✅ تم", "ag:mdone"), btn("🗑️ مسح الوسائط", "ag:mclear")]])
+
+
 # ───────────────────────── Telegram handlers ─────────────────────────
 def is_admin(update):
     u = update.effective_user
@@ -452,28 +557,171 @@ def is_admin(update):
 
 def wants_text(ud):
     st = ud.get("agency")
-    return bool(st) and st.get("stage") in ("request", "edit")
+    return bool(st) and st.get("stage") in ("request", "edit", "chat", "contact")
+
+
+def new_state(name=None):
+    st = {"stage": "panel", "name": name, "saved": get_client(name) if name else None,
+          "profile": get_profile(name) if name else {}}
+    return st
+
+
+def lookup(items, key, index):
+    for it in items:
+        if it[0] == key:
+            return it[index]
+    return None
+
+
+def settings_text(cfg):
+    theme = lookup(THEME_CHOICES, cfg.get("theme"), 1) or "ألوان الفريق"
+    style = lookup(STYLE_CHOICES, cfg.get("style"), 1) or "تلقائي"
+    voice = next((label for _, v, label in VOICE_CHOICES if v == cfg.get("voice")), "الافتراضي")
+    sizes = " + ".join(cfg.get("sizes") or ["9:16"])
+    return f"اللون: {theme}\nالنمط: {style}\nالصوت: {voice}\nالمقاس: {sizes}"
+
+
+def panel_text(st):
+    prof = st.get("profile") or {}
+    name = st.get("name")
+    if not name:
+        return ("🏢 لوحة شركتك\nلم تحدد عميلاً. للعمل على ملف عميل اكتب: /agency اسم العميل\n"
+                "ويمكنك مع ذلك فتح حملة جديدة أو التحدث مع أي مدير.")
+    contact = [k for k in ("phone", "address", "hours", "link") if prof.get(k)]
+    return (f"🏢 ملف العميل: {name}\n"
+            f"📎 وسائط: {len(prof.get('media') or [])}   🏷️ شعار: {'نعم' if prof.get('logo') else 'لا'}"
+            f"   📞 بيانات: {len(contact)} من 4\n"
+            f"🗒️ ملف الحملات: {'موجود' if st.get('saved') else 'لا يوجد بعد'}")
+
+
+def file_text(st):
+    prof = st.get("profile") or {}
+    lines = [panel_text(st), ""]
+    for key, label in (("phone", "الهاتف"), ("address", "العنوان"), ("hours", "الساعات"), ("link", "الرابط")):
+        lines.append(f"{label}: {prof.get(key) or '—'}")
+    lines.append("\nإعدادات الفيديو المحفوظة:\n" + settings_text(prof.get("settings") or {}))
+    return "\n".join(lines)
 
 
 async def agency_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update):
         return
     name = " ".join(context.args).strip()[:60] or None
-    saved = get_client(name)
-    context.user_data["agency"] = {"stage": "request", "name": name, "saved": saved}
-    if saved:
-        txt = f"📁 فتحت ملف العميل «{name}» بما حُفظ عنه.\nما المطلوب هذه المرة؟ أرسله في رسالة واحدة."
-    elif name:
-        txt = (f"👤 عميل جديد: «{name}».\nأرسل طلبه في رسالة واحدة: النشاط، المنطقة، الجمهور، "
-               "الأسعار الحقيقية، الهدف، والميزانية (ولو صفر).")
+    st = new_state(name)
+    context.user_data["agency"] = st
+    await update.message.reply_text(panel_text(st), reply_markup=panel_kb())
+
+
+async def reply_long(msg, text, markup=None):
+    parts = chunks(text) or [text]
+    for i, part in enumerate(parts):
+        await msg.reply_text(part, reply_markup=markup if i == len(parts) - 1 else None)
+
+
+def client_context(st):
+    parts = []
+    if st.get("name"):
+        parts.append(f"العميل: {st['name']}")
+    if st.get("saved"):
+        parts.append("ملخص محفوظ عن العميل:\n" + st["saved"][:1500])
+    prof = st.get("profile") or {}
+    info = [f"{lbl}: {prof[k]}" for k, lbl in (("phone", "الهاتف"), ("address", "العنوان"),
+                                               ("hours", "الساعات"), ("link", "الرابط")) if prof.get(k)]
+    if info:
+        parts.append("\n".join(info))
+    for key, label in (("plan", "خطة المدير العام"), ("ads", "مواد الدعاية"), ("mkt", "مواد التسويق")):
+        if st.get(key):
+            parts.append(f"{label}:\n{st[key][:1200]}")
+    if st.get("video"):
+        parts.append("مشاهد الفيديو الحالية:\n" + video_text(st["video"])[:1000])
+    return "\n\n".join(parts)
+
+
+async def manager_reply(st, key, text):
+    chats = st.setdefault("chats", {})
+    history = chats.setdefault(key, [])
+    ctx = client_context(st)
+    hist = "\n".join(f"{'المالك' if who == 'u' else 'أنت'}: {t[:600]}" for who, t in history[-6:])
+    prompt = (f"معلومات العمل الحالية:\n{ctx}\n\n" if ctx else "") \
+        + (f"آخر المحادثة:\n{hist}\n\n" if hist else "") + f"رسالة المالك الآن:\n{text}"
+    reply = clean(await ask(MANAGERS[key][1], prompt))
+    history.extend([("u", text), ("m", reply)])
+    del history[:-12]
+    return reply
+
+
+async def run_manager(msg, st, key, text):
+    wait = await msg.reply_text("⏳ " + MANAGERS[key][0] + " يكتب...")
+    try:
+        reply = await manager_reply(st, key, text)
+    except AgencyError as e:
+        reply = f"⚠️ {e}"
+    except Exception as e:
+        log.exception("manager chat failed")
+        reply = f"⚠️ خطأ غير متوقع: {type(e).__name__}: {str(e)[:150]}"
+    try:
+        await wait.delete()
+    except Exception:
+        pass
+    await reply_long(msg, reply, chat_kb(key))
+
+
+async def manager_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update):
+        return
+    cmd = (update.message.text or "").split()[0].lstrip("/").split("@")[0].lower()
+    key = MANAGER_COMMANDS.get(cmd)
+    if not key:
+        return
+    st = context.user_data.get("agency")
+    if not st:
+        st = new_state()
+        context.user_data["agency"] = st
+    if st.get("stage") == "busy":
+        await update.message.reply_text("⏳ هناك حملة قيد التنفيذ الآن، انتظر حتى تنتهي.")
+        return
+    st["stage"], st["manager"] = "chat", key
+    args = " ".join(context.args).strip()
+    if args:
+        await run_manager(update.message, st, key, args)
     else:
-        txt = ("أرسل طلب العميل في رسالة واحدة: النشاط، المنطقة، الجمهور، الأسعار الحقيقية، "
-               "الهدف، والميزانية.\nولحفظ ملف للعميل اكتب اسمه بعد الأمر، مثل: /agency دوم الخرطوم")
-    await update.message.reply_text(txt, reply_markup=kb_cancel())
+        await update.message.reply_text(f"💬 تتحدث الآن مع {MANAGERS[key][0]}. اكتب رسالتك.", reply_markup=chat_kb(key))
+
+
+CONTACT_KEYS = [("phone", ("الهاتف", "هاتف", "الجوال", "جوال", "رقم")),
+                ("address", ("العنوان", "عنوان", "الموقع")),
+                ("hours", ("الساعات", "ساعات", "الدوام", "مواعيد")),
+                ("link", ("الرابط", "رابط", "الصفحة")),
+                ("whatsapp", ("واتساب", "واتس", "وتساب"))]
+
+
+def parse_contact(text):
+    out = {}
+    for line in text.replace("：", ":").splitlines():
+        key, sep, val = line.partition(":")
+        key, val = key.strip(), val.strip()
+        if not sep or not val:
+            continue
+        for field, names in CONTACT_KEYS:
+            if any(key.startswith(n) for n in names):
+                out[field] = val[:300]
+                break
+    wa = out.pop("whatsapp", None)
+    if wa and not out.get("link"):
+        digits = re.sub(r"\D", "", wa)
+        if 8 <= len(digits) <= 15:
+            out["link"] = "https://wa.me/" + digits
+    link = out.get("link")
+    if link and not link.startswith(("http://", "https://")):
+        if " " in link or "." not in link:
+            out.pop("link")
+        else:
+            out["link"] = "https://" + link
+    return out
 
 
 async def text_gate(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Runs before the bot's normal text handler. Only the owner, only while /agency is waiting for text."""
+    """Runs before the bot's normal text handler. Only the owner, only while the agency is waiting for text."""
     chat = update.effective_chat
     if chat is not None and chat.type != "private":
         return
@@ -483,15 +731,99 @@ async def text_gate(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not is_admin(update):
-        context.user_data.pop("agency", None)
-        return
     st = context.user_data["agency"]
-    text = (update.message.text or "").strip()
-    if st["stage"] == "request":
-        await execute(update.message, context, text)
-    elif st["stage"] == "edit":
-        await execute(update.message, context, text, edit_text=text)
+    msg = update.message
+    text = (msg.text or "").strip()
+    stage = st["stage"]
+    if stage == "request":
+        await execute(msg, context, text)
+    elif stage == "edit":
+        await execute(msg, context, text, edit_text=text)
+    elif stage == "chat":
+        await run_manager(msg, st, st.get("manager") or "gm", text)
+    elif stage == "contact":
+        found = parse_contact(text)
+        if not found:
+            await msg.reply_text("لم أجد بيانات بالشكل المطلوب. اكتب كل بند في سطر مثل:\nالهاتف: 0912345678",
+                                 reply_markup=kb_cancel())
+            return
+        prof = get_profile(st["name"])
+        prof.update(found)
+        save_profile(st["name"], prof)
+        st["profile"], st["stage"] = prof, "panel"
+        await msg.reply_text("✅ حُفظت البيانات:\n" + file_text(st), reply_markup=panel_kb())
+
+
+async def media_gate(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Receives client photos, clips and the logo while the owner is in the media/logo step."""
+    chat = update.effective_chat
+    if chat is not None and chat.type != "private":
+        return
+    st = context.user_data.get("agency")
+    if not (is_admin(update) and st and st.get("stage") in ("media", "logo")):
+        return
+    msg = update.message
+    kind, file_id, size = None, None, 0
+    if getattr(msg, "photo", None):
+        kind, file_id, size = "photo", msg.photo[-1].file_id, msg.photo[-1].file_size or 0
+    elif getattr(msg, "video", None):
+        kind, file_id, size = "video", msg.video.file_id, msg.video.file_size or 0
+    elif getattr(msg, "document", None):
+        mime = msg.document.mime_type or ""
+        kind = "photo" if mime.startswith("image/") else "video" if mime.startswith("video/") else None
+        file_id, size = msg.document.file_id, msg.document.file_size or 0
+    if not kind:
+        await msg.reply_text("أرسل صورة أو مقطع فيديو قصيراً.")
+    elif size > MAX_FILE:
+        await msg.reply_text("الملف أكبر من 19 ميجابايت، البوت لا يستطيع قراءته. أرسل نسخة أصغر أو أقصر.")
+    elif st["stage"] == "logo" and kind != "photo":
+        await msg.reply_text("الشعار يجب أن يكون صورة. الأفضل إرسالها كملف (PNG بخلفية شفافة).")
+    else:
+        prof = get_profile(st["name"])
+        if st["stage"] == "logo":
+            prof["logo"] = file_id
+            save_profile(st["name"], prof)
+            st["profile"], st["stage"] = prof, "panel"
+            await msg.reply_text("✅ حُفظ الشعار.\n\n" + panel_text(st), reply_markup=panel_kb())
+        else:
+            media = prof.setdefault("media", [])
+            if len(media) >= MAX_MEDIA:
+                await msg.reply_text(f"وصلت للحد الأقصى ({MAX_MEDIA}). امسح الوسائط أو اضغط تم.", reply_markup=media_kb())
+            else:
+                media.append({"k": kind, "id": file_id})
+                save_profile(st["name"], prof)
+                st["profile"] = prof
+                await msg.reply_text(f"✅ حُفظت ({len(media)} من {MAX_MEDIA}). أرسل المزيد أو اضغط تم.", reply_markup=media_kb())
+    raise ApplicationHandlerStop
+
+
+# ───────────────────────── video: settings, job, dispatch ─────────────────────────
+def build_job(st, cfg):
+    job = json.loads(json.dumps(st["video"]))
+    prof = st.get("profile") or {}
+    if cfg.get("theme"):
+        job["theme"] = cfg["theme"]
+    if cfg.get("style"):
+        job["style"] = cfg["style"]
+    voice = cfg.get("voice") or VOICE
+    if voice:
+        job["voice"] = voice
+    job["sizes"] = cfg.get("sizes") or ["9:16"]
+    notes = []
+    media = prof.get("media") or []
+    if media:
+        for i, scene in enumerate(job["scenes"]):
+            item = media[i % len(media)]
+            scene["video" if item["k"] == "video" else "image"] = "tg:" + item["id"]
+        notes.append(f"{len(media)} من وسائط العميل")
+    if prof.get("logo"):
+        job["logo"] = "tg:" + prof["logo"]
+        notes.append("الشعار")
+    closing = {k: prof[k] for k in ("phone", "address", "hours", "link") if prof.get(k)}
+    if closing:
+        job["closing"] = closing
+        notes.append("مشهد ختامي" + (" مع QR" if closing.get("link") else ""))
+    return job, notes
 
 
 async def dispatch_video(job, chat_id):
@@ -507,6 +839,30 @@ async def dispatch_video(job, chat_id):
         raise AgencyError(f"GitHub رفض الطلب (HTTP {r.status_code}). تأكد من صلاحية المفتاح واسم المستودع")
 
 
+async def launch_video(q, st, user_id, cfg):
+    try:
+        job, notes = build_job(st, cfg)
+        await dispatch_video(job, user_id)
+        await q.answer("أُرسل الطلب")
+        extra = ("\nيتضمن: " + "، ".join(notes)) if notes else ""
+        await q.message.reply_text("🎬 بدأ تصيير الفيديو، يصلك هنا مع صورة الغلاف خلال دقائق." + extra)
+    except AgencyError as e:
+        await q.answer()
+        await q.message.reply_text(f"⚠️ {e}")
+    except Exception:
+        log.exception("video dispatch failed")
+        await q.answer()
+        await q.message.reply_text("⚠️ تعذّر الاتصال بـ GitHub، حاول بعد قليل.")
+
+
+def save_settings(st, cfg):
+    if st.get("name"):
+        prof = get_profile(st["name"])
+        prof["settings"] = cfg
+        save_profile(st["name"], prof)
+        st["profile"] = prof
+
+
 async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     if not is_admin(update):
@@ -514,55 +870,157 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     st = context.user_data.get("agency")
     action = q.data.split(":", 1)[1]
+    msg = q.message
     if action == "cancel":
         context.user_data.pop("agency", None)
-        await q.answer("أُلغي")
-        await q.message.reply_text("تم الإلغاء.")
+        await q.answer("أُغلق")
+        await msg.reply_text("تم الإغلاق. للعودة اكتب /agency")
         return
-    if not st or st.get("stage") != "done":
-        await q.answer("لا يوجد عمل جاهز. ابدأ بـ /agency", show_alert=True)
+    if not st:
+        await q.answer("ابدأ بـ /agency", show_alert=True)
         return
-    if action == "ok":
+    if st.get("stage") == "busy":
+        await q.answer("هناك حملة قيد التنفيذ، انتظر حتى تنتهي.", show_alert=True)
+        return
+    needs_client = {"media", "logo", "contact"}
+    if action in needs_client and not st.get("name"):
+        await q.answer("هذه الميزة تحتاج اسم عميل: اكتب /agency اسم العميل", show_alert=True)
+        return
+
+    # ── panel
+    if action == "panel":
+        st["stage"] = "panel"
+        await q.answer()
+        await msg.reply_text(panel_text(st), reply_markup=panel_kb())
+    elif action == "new":
+        st["stage"] = "request"
+        await q.answer()
+        if st.get("saved"):
+            txt = "أرسل ما المطلوب هذه المرة في رسالة واحدة (بيانات العميل المحفوظة تُستخدم تلقائياً)."
+        else:
+            txt = ("أرسل طلب العميل في رسالة واحدة: النشاط، المنطقة، الجمهور، الأسعار الحقيقية، "
+                   "الهدف، والميزانية (ولو صفر).")
+        await msg.reply_text(txt, reply_markup=kb_cancel())
+    elif action == "file":
+        await q.answer()
+        await msg.reply_text(file_text(st), reply_markup=panel_kb())
+    elif action == "media":
+        st["stage"] = "media"
+        await q.answer()
+        await msg.reply_text(f"📎 أرسل صور العميل ومقاطعه القصيرة، حتى {MAX_MEDIA} ملفاً وبحد 19 ميجابايت للملف. "
+                             "تُستخدم كخلفيات للمشاهد بالترتيب. اضغط تم عند الانتهاء.", reply_markup=media_kb())
+    elif action == "mdone":
+        st["stage"] = "panel"
+        await q.answer()
+        await msg.reply_text(panel_text(st), reply_markup=panel_kb())
+    elif action == "mclear":
+        prof = get_profile(st["name"])
+        prof["media"] = []
+        save_profile(st["name"], prof)
+        st["profile"] = prof
+        await q.answer("مُسحت")
+        await msg.reply_text("🗑️ مُسحت وسائط العميل. أرسل جديدة أو اضغط تم.", reply_markup=media_kb())
+    elif action == "logo":
+        st["stage"] = "logo"
+        await q.answer()
+        await msg.reply_text("🏷️ أرسل شعار العميل كصورة. الأفضل إرساله كملف (PNG بخلفية شفافة) لتبقى الشفافية.",
+                             reply_markup=kb_cancel())
+    elif action == "contact":
+        st["stage"] = "contact"
+        await q.answer()
+        await msg.reply_text("📞 أرسل بيانات التواصل الحقيقية، كل بند في سطر (يكفي ما تملكه):\n\n"
+                             "الهاتف: 0912345678\nالعنوان: أم درمان، شارع الأربعين\nالساعات: من 9 صباحاً حتى 11 مساءً\n"
+                             "واتساب: 249912345678\nالرابط: https://...\n\nتظهر في مشهد ختامي مع رمز QR للرابط أو الواتساب.",
+                             reply_markup=kb_cancel())
+    # ── managers
+    elif action == "mgrs":
+        st["stage"] = "panel"
+        await q.answer()
+        await msg.reply_text("👔 اختر المدير الذي تريد التحدث معه. ويمكنك أيضاً استخدام الأوامر: "
+                             "/gm /ads /mkt /vid /pub /rev /sec", reply_markup=managers_kb())
+    elif action.startswith("m:"):
+        key = action[2:]
+        if key not in MANAGERS:
+            await q.answer()
+            return
+        st["stage"], st["manager"] = "chat", key
+        await q.answer()
+        await msg.reply_text(f"💬 تتحدث الآن مع {MANAGERS[key][0]}. اكتب رسالتك.", reply_markup=chat_kb(key))
+    elif action == "mv":
+        last = next((t for who, t in reversed((st.get("chats") or {}).get("vid", [])) if who == "m"), None)
+        if not last:
+            await q.answer("تحدث مع مدير الفيديو أولاً", show_alert=True)
+            return
+        await q.answer("جارٍ التحويل...")
+        try:
+            raw = await ask(VIDEO_PROMPT, f"{client_context(st)}\n\nحوّل هذا إلى ملف المشاهد:\n{last}", json_mode=True)
+            st["video"] = parse_video(raw, st.get("name") or "", VOICE)
+            await msg.reply_text(f"✅ جهزت {len(st['video']['scenes'])} مشاهد.\n{video_text(st['video'])}",
+                                 reply_markup=InlineKeyboardMarkup([[btn("🎬 اصنع فيديو", "ag:video")]]))
+        except AgencyError as e:
+            await msg.reply_text(f"⚠️ {e}")
+    # ── campaign result
+    elif action == "ok":
+        if st.get("stage") != "done":
+            await q.answer("لا يوجد عمل جاهز.", show_alert=True)
+            return
         if st.get("name"):
             brief = st["request"] if not st.get("saved") else st["saved"] + "\n" + st["request"].split("طلب جديد:\n")[-1]
             save_client(st["name"], brief)
+            st["saved"] = brief
             await q.answer("تم الحفظ")
-            await q.message.reply_text(f"✅ اعتُمدت الحملة وحُفظ ملف «{st['name']}». "
-                                       f"لاحقاً اكتب /agency {st['name']} لتكمل عليه.")
+            await msg.reply_text(f"✅ اعتُمدت الحملة وحُفظ ملف «{st['name']}». لاحقاً اكتب /agency {st['name']} لتكمل عليه.")
         else:
             await q.answer("تم الاعتماد")
-            await q.message.reply_text("✅ اعتُمدت الحملة. (لم يُحفظ ملف عميل لأنك لم تكتب اسماً بعد /agency)")
+            await msg.reply_text("✅ اعتُمدت الحملة. (لم يُحفظ ملف عميل لأنك لم تكتب اسماً بعد /agency)")
     elif action == "edit":
+        if st.get("stage") != "done":
+            await q.answer("لا يوجد عمل جاهز.", show_alert=True)
+            return
         st["stage"] = "edit"
         await q.answer()
-        await q.message.reply_text("✏️ اكتب ما تريد تغييره، وسيعيد العمل القسم المعني فقط ثم تمر المواد على المراجعات.",
-                                   reply_markup=kb_cancel())
-    elif action == "video":
-        await q.answer()
-        await q.message.reply_text("🎨 اختر ألوان خلفية الفيديو:", reply_markup=theme_kb())
-    elif action.startswith("th:"):
-        val = action[3:]
-        st["theme"] = val if val in dict(THEME_CHOICES) else None
-        await q.answer()
-        await q.message.reply_text("🖼️ واختر نمط الخلفية:", reply_markup=style_kb())
-    elif action.startswith("st:"):
-        val = action[3:]
-        job = dict(st["video"])
-        if st.get("theme"):
-            job["theme"] = st["theme"]
-        if val in dict(STYLE_CHOICES):
-            job["style"] = val
-        try:
-            await dispatch_video(job, update.effective_user.id)
-            await q.answer("أُرسل الطلب")
-            await q.message.reply_text("🎬 بدأ تصيير الفيديو، يصلك هنا خلال دقيقة إلى ثلاث دقائق.")
-        except AgencyError as e:
+        await msg.reply_text("✏️ اكتب ما تريد تغييره، وسيعيد العمل القسم المعني فقط ثم تمر المواد على المراجعات.",
+                             reply_markup=kb_cancel())
+    # ── video settings and launch
+    elif action in ("video", "go", "cfg") or action.split(":")[0] in ("th", "st", "vo", "sz"):
+        if not st.get("video"):
+            await q.answer("لا توجد مشاهد فيديو بعد.", show_alert=True)
+            return
+        kind, _, val = action.partition(":")
+        prof_cfg = dict((st.get("profile") or {}).get("settings") or {})
+        if action == "video":
             await q.answer()
-            await q.message.reply_text(f"⚠️ {e}")
-        except Exception:
-            log.exception("video dispatch failed")
+            await msg.reply_text("🎬 إعدادات الفيديو الحالية:\n" + settings_text(prof_cfg),
+                                 reply_markup=InlineKeyboardMarkup([[btn("▶️ ابدأ بها", "ag:go")],
+                                                                    [btn("🎨 غيّر الإعدادات", "ag:cfg")]]))
+        elif action == "go":
+            await launch_video(q, st, update.effective_user.id, prof_cfg)
+        elif action == "cfg":
+            st["cfg"] = {}
             await q.answer()
-            await q.message.reply_text("⚠️ تعذّر الاتصال بـ GitHub، حاول بعد قليل.")
+            await msg.reply_text("🎨 اختر ألوان الخلفية:", reply_markup=theme_kb())
+        elif kind == "th":
+            st.setdefault("cfg", {})["theme"] = val if val in dict(THEME_CHOICES) else None
+            await q.answer()
+            await msg.reply_text("🖼️ اختر نمط الخلفية:", reply_markup=style_kb())
+        elif kind == "st":
+            st.setdefault("cfg", {})["style"] = val if val in dict(STYLE_CHOICES) else None
+            await q.answer()
+            await msg.reply_text("🎙️ اختر الصوت:", reply_markup=voice_kb())
+        elif kind == "vo":
+            voice = next((v for k, v, _ in VOICE_CHOICES if k == val), None)
+            st.setdefault("cfg", {})["voice"] = voice
+            await q.answer()
+            await msg.reply_text("📐 اختر مقاس الفيديو:", reply_markup=size_kb())
+        elif kind == "sz":
+            sizes = next((s for k, s, _ in SIZE_CHOICES if k == val), ["9:16"])
+            cfg = dict(st.get("cfg") or {})
+            cfg["sizes"] = sizes
+            st["cfg"] = cfg
+            save_settings(st, cfg)
+            await launch_video(q, st, update.effective_user.id, cfg)
+    else:
+        await q.answer()
 
 
 def register(app, admin_id, db_path):
@@ -570,5 +1028,7 @@ def register(app, admin_id, db_path):
     ADMIN_ID, DB_PATH = admin_id, db_path
     init_db()
     app.add_handler(CommandHandler("agency", agency_cmd))
+    app.add_handler(CommandHandler(list(MANAGER_COMMANDS), manager_cmd))
     app.add_handler(CallbackQueryHandler(on_button, pattern=r"^ag:"))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, text_gate), group=-4)
+    app.add_handler(MessageHandler(filters.PHOTO | filters.VIDEO | filters.Document.ALL, media_gate), group=-4)
