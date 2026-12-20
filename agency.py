@@ -15,6 +15,7 @@ import os
 import re
 import sqlite3
 import time
+import uuid
 
 import httpx
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
@@ -23,9 +24,6 @@ from telegram.ext import (ApplicationHandlerStop, CallbackQueryHandler, CommandH
 
 log = logging.getLogger("agency")
 
-GEMINI_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
-GEMINI_MODELS = [m.strip() for m in os.environ.get(
-    "GEMINI_MODEL", "gemini-3.5-flash-lite,gemini-3.1-flash-lite").split(",") if m.strip()]
 GH_TOKEN = os.environ.get("GITHUB_TOKEN", "").strip()
 GH_REPO = os.environ.get("GITHUB_REPO", "bzrabazar-hash/agency-video").strip()
 GH_WORKFLOW = "video.yml"
@@ -33,14 +31,17 @@ GH_REF = "main"
 VOICE = os.environ.get("AGENCY_VOICE", "").strip()
 
 MAX_REVISIONS = 2
-MIN_GAP = 4.5          # seconds between model calls (free tier is ~15 calls/minute)
+GAP_SCALE = 1.0        # multiplies the per-provider pause between calls (tests set it to 0)
 CHUNK = 3900
 
 ADMIN_ID = 0
 DB_PATH = "usage.db"
 _lock = asyncio.Lock()          # one agency job at a time
-_pace_lock = asyncio.Lock()
-_last_call = [0.0]
+_pace_locks = {}
+_last_call = {}
+COOLDOWN = {}        # provider -> time until which it is skipped after a 429
+WHO = {}             # role -> "provider/model" that answered last
+STATS = {}           # provider -> {"ok": n, "fail": n, "last": text}
 
 
 class AgencyError(Exception):
@@ -110,13 +111,76 @@ ads = الدعاية (شعارات، نصوص إعلانية، أفكار بصر
 أرجع JSON فقط: {"sections":["ads"]} واجعلها كل الأقسام إن كان الطلب عاماً."""
 
 
-# ───────────────────────── model call ─────────────────────────
-async def _pace():
-    async with _pace_lock:
-        wait = _last_call[0] + MIN_GAP - time.monotonic()
+# ───────────────────────── model call: several free providers with fail-over ─────────────────────────
+PROVIDERS = {
+    "cerebras": {"label": "Cerebras", "kind": "openai", "base": "https://api.cerebras.ai/v1", "key": "CEREBRAS_API_KEY",
+                 "model_env": "CEREBRAS_MODEL", "models": ["gpt-oss-120b"], "gap": 2.2, "max_chars": 12000},
+    "groq": {"label": "Groq", "kind": "openai", "base": "https://api.groq.com/openai/v1", "key": "GROQ_API_KEY",
+             "model_env": "GROQ_MODEL", "models": ["openai/gpt-oss-120b"], "gap": 6.5},
+    "openrouter": {"label": "OpenRouter", "kind": "openai", "base": "https://openrouter.ai/api/v1",
+                   "key": "OPENROUTER_API_KEY", "model_env": "OPENROUTER_MODEL", "models": ["openrouter/free"], "gap": 3.2},
+    "mistral": {"label": "Mistral", "kind": "openai", "base": "https://api.mistral.ai/v1", "key": "MISTRAL_API_KEY",
+                "model_env": "MISTRAL_MODEL", "models": ["mistral-small-latest"], "gap": 1.3},
+    "gemini": {"label": "Gemini", "kind": "gemini", "key": "GEMINI_API_KEY", "model_env": "GEMINI_MODEL",
+               "models": ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite"], "gap": 4.5},
+}
+DEFAULT_ORDER = "cerebras,groq,openrouter,mistral,gemini"
+ROLE_LABELS = {"gm": "المدير العام", "ads": "الدعاية", "mkt": "التسويق", "vid": "الفيديو",
+               "rev": "المراجعات", "pub": "النشر", "sec": "السكرتير", "ops": "مهندس التشغيل"}
+
+
+def _env(name):
+    return os.environ.get(name, "").strip()
+
+
+def provider_models(name):
+    cfg = PROVIDERS[name]
+    custom = [m.strip() for m in _env(cfg["model_env"]).split(",") if m.strip()]
+    return custom or list(cfg["models"])
+
+
+def provider_active(name):
+    return bool(_env(PROVIDERS[name]["key"]))
+
+
+def role_of(system):
+    table = {GM_PROMPT: "gm", ADS_PROMPT: "ads", MKT_PROMPT: "mkt", VIDEO_PROMPT: "vid",
+             REVIEW_PROMPT: "rev", PUB_PROMPT: "pub", ROUTE_PROMPT: "route"}
+    if system in table:
+        return table[system]
+    for key, (_, prompt) in MANAGERS.items():
+        if system == prompt:
+            return key
+    return None
+
+
+def parse_route(text):
+    routes = {}
+    for part in text.split(","):
+        role, sep, prov = part.partition("=")
+        if sep and role.strip() and prov.strip() in PROVIDERS:
+            routes[role.strip().lower()] = prov.strip().lower()
+    return routes
+
+
+def build_chain(role):
+    order = [p.strip().lower() for p in (_env("AGENCY_AI_ORDER") or DEFAULT_ORDER).split(",")]
+    order = [p for p in order if p in PROVIDERS]
+    order += [p for p in PROVIDERS if p not in order]
+    wanted = parse_route(_env("AGENCY_ROUTE")).get(role or "")
+    if wanted in order:
+        order = [wanted] + [p for p in order if p != wanted]
+    return [(p, m) for p in order if provider_active(p) for m in provider_models(p)]
+
+
+async def _pace(provider):
+    lock = _pace_locks.setdefault(provider, asyncio.Lock())
+    async with lock:
+        gap = PROVIDERS[provider]["gap"] * GAP_SCALE
+        wait = _last_call.get(provider, 0.0) + gap - time.monotonic()
         if wait > 0:
             await asyncio.sleep(wait)
-        _last_call[0] = time.monotonic()
+        _last_call[provider] = time.monotonic()
 
 
 def _extract(data):
@@ -130,38 +194,92 @@ def _extract(data):
     return text
 
 
-async def ask(system, text, json_mode=False):
-    if not GEMINI_KEY:
-        raise AgencyError("المتغير GEMINI_API_KEY غير مضبوط في الاستضافة")
-    body = {"system_instruction": {"parts": [{"text": system}]},
-            "contents": [{"role": "user", "parts": [{"text": text}]}],
-            "generationConfig": {"temperature": 0.7}}
-    if json_mode:
-        body["generationConfig"]["responseMimeType"] = "application/json"
-    last = "no model"
+def _extract_openai(data):
+    try:
+        text = (data["choices"][0]["message"]["content"] or "").strip()
+    except (KeyError, IndexError, TypeError):
+        text = ""
+    text = re.sub(r"<think>.*?</think>", "", text, flags=re.S).strip()
+    if not text:
+        raise AgencyError("رد النموذج فارغ")
+    return text
+
+
+async def _call(client, name, model, system, text, json_mode):
+    """One request to one provider. Returns (status_code, text_or_None)."""
+    cfg = PROVIDERS[name]
+    key = _env(cfg["key"])
+    if cfg["kind"] == "gemini":
+        body = {"system_instruction": {"parts": [{"text": system}]},
+                "contents": [{"role": "user", "parts": [{"text": text}]}],
+                "generationConfig": {"temperature": 0.7}}
+        if json_mode:
+            body["generationConfig"]["responseMimeType"] = "application/json"
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+        r = await client.post(url, json=body, headers={"x-goog-api-key": key})
+        extract = _extract
+    else:
+        sys_text = system + ("\nأرجع JSON صالحاً فقط بلا أي شرح." if json_mode else "")
+        body = {"model": model, "temperature": 0.7,
+                "messages": [{"role": "system", "content": sys_text}, {"role": "user", "content": text}]}
+        r = await client.post(cfg["base"] + "/chat/completions", json=body, headers={"Authorization": f"Bearer {key}"})
+        extract = _extract_openai
+    if r.status_code != 200:
+        return r.status_code, None
+    try:
+        return 200, extract(r.json())
+    except (AgencyError, ValueError):
+        return 502, None
+
+
+def _record(name, ok, note=""):
+    st = STATS.setdefault(name, {"ok": 0, "fail": 0, "last": ""})
+    if ok:
+        st["ok"] += 1
+    else:
+        st["fail"] += 1
+        st["last"] = note
+
+
+async def ask(system, text, json_mode=False, role=None):
+    role = role or role_of(system)
+    chain = build_chain(role)
+    if not chain:
+        raise AgencyError("لا يوجد أي مفتاح نموذج. أضف GEMINI_API_KEY أو GROQ_API_KEY أو CEREBRAS_API_KEY "
+                          "أو OPENROUTER_API_KEY أو MISTRAL_API_KEY في الاستضافة")
+    size = len(system) + len(text)
+    errors = []
     async with httpx.AsyncClient(timeout=120) as client:
-        for model in GEMINI_MODELS:
-            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-            for attempt in range(3):
-                await _pace()
+        for round_ in range(2):
+            limited = False
+            for name, model in chain:
+                if size > PROVIDERS[name].get("max_chars", 10 ** 9):
+                    continue
+                if round_ == 0 and COOLDOWN.get(name, 0) > time.monotonic():
+                    limited = True
+                    continue
+                await _pace(name)
                 try:
-                    r = await client.post(url, json=body, headers={"x-goog-api-key": GEMINI_KEY})
+                    status, out = await _call(client, name, model, system, text, json_mode)
                 except httpx.HTTPError as e:
-                    last = f"{model}: {type(e).__name__}"
-                    await asyncio.sleep(3)
+                    status, out = 0, None
+                    errors.append(f"{name}/{model}: {type(e).__name__}")
+                    _record(name, False, type(e).__name__)
                     continue
-                if r.status_code == 200:
-                    try:
-                        return _extract(r.json())
-                    except (AgencyError, ValueError) as e:
-                        last = f"{model}: {e}"
-                        break
-                if r.status_code == 429 and attempt < 2:
-                    await asyncio.sleep(25)
-                    continue
-                last = f"{model}: HTTP {r.status_code}"
+                if status == 200 and out:
+                    _record(name, True)
+                    if role:
+                        WHO[role] = f"{PROVIDERS[name]['label']} ({model})"
+                    return out
+                if status == 429:
+                    COOLDOWN[name] = time.monotonic() + 60
+                    limited = True
+                errors.append(f"{name}/{model}: HTTP {status}")
+                _record(name, False, f"HTTP {status} ({model})")
+            if not limited:
                 break
-    raise AgencyError(f"تعذّر الاتصال بالنموذج ({last}). تحقق من GEMINI_API_KEY ومن اسم GEMINI_MODEL")
+            await asyncio.sleep(20 * GAP_SCALE)
+    raise AgencyError("تعذّر الحصول على رد من أي نموذج: " + " ؛ ".join(errors[-4:] or ["لا مزود مناسب لحجم الطلب"]))
 
 
 # ───────────────────────── text helpers ─────────────────────────
@@ -279,6 +397,7 @@ def init_db():
         _db("ALTER TABLE agency_clients ADD COLUMN profile TEXT")
     except sqlite3.OperationalError:
         pass   # column already there
+    _db("CREATE TABLE IF NOT EXISTS agency_reminders (id INTEGER PRIMARY KEY AUTOINCREMENT, due INTEGER, text TEXT, sent INTEGER DEFAULT 0)")
 
 
 def get_profile(name):
@@ -366,13 +485,21 @@ async def run_round(st, sections, feedback, say):
     st["verdict"] = verdict
     await say("📅 مدير النشر يجهّز الجدول...")
     st["pub"] = clean(await ask(PUB_PROMPT, f"{base(st)}\n\nالدعاية المعتمدة:\n{st['ads']}\n\nالتسويق المعتمد:\n{st['mkt']}"))
+    st["who"] = {r: WHO[r] for r in ("gm", "ads", "mkt", "vid", "rev", "pub") if r in WHO}
+
+
+def who_line(st):
+    who = st.get("who") or {}
+    if not who:
+        return ""
+    return "\n\n🤖 النماذج: " + "، ".join(f"{ROLE_LABELS[r]}: {who[r]}" for r in ROLE_LABELS if r in who)
 
 
 def final_text(st):
     head = "✅ وافقت المراجعات" if st.get("approved") else "⚠️ المراجعات لم توافق بعد المحاولات، راجع الملاحظات بنفسك"
     return (f"{head}\n\n📣 الدعاية والإعلان\n{st['ads']}\n\n🎯 التسويق\n{st['mkt']}"
             f"\n\n🎬 الفيديو (المشاهد)\n{video_text(st['video'])}\n\n📅 جدول النشر\n{st['pub']}"
-            f"\n\n🔎 المراجعات\n{st['verdict']}")
+            f"\n\n🔎 المراجعات\n{st['verdict']}" + who_line(st))
 
 
 def kb():
@@ -496,7 +623,407 @@ MANAGERS = {
             COMMON + "\nأنت السكرتير الشخصي لمالك الشركة: تلخص ملفات العملاء والحملات، وترتب المهام والمتابعات، "
                      "وتنبّه إلى المعلومات الناقصة. لا تؤلف بيانات غير موجودة."),
 }
-MANAGER_COMMANDS = {"gm": "gm", "ads": "ads", "mkt": "mkt", "vid": "vid", "pub": "pub", "rev": "rev", "sec": "sec"}
+MANAGERS["ops"] = ("🛠️ مهندس التشغيل",
+                   COMMON + "\nأنت مهندس التشغيل. تفحص جاهزية النظام وتشخّص أعطال تصيير الفيديو من السجلات الفعلية "
+                            "في GitHub عبر أدواتك، ولا تخمّن. اشرح للمالك السبب والخطوة العملية التي عليه فعلها.")
+TOOL_ROLES = {
+    "gm": {"list_clients", "client_file", "check_setup", "video_runs", "schedule_reminder"},
+    "sec": {"list_clients", "client_file", "schedule_reminder", "check_setup"},
+    "vid": {"client_file", "video_runs", "run_diagnosis", "rerun_last_video"},
+    "pub": {"client_file", "schedule_reminder"},
+    "ops": {"check_setup", "video_runs", "run_diagnosis", "rerun_last_video", "client_file", "list_clients"},
+}
+NO_TOOLS = ("\nأنت نموذج لغوي يكتب نصاً فقط: لا تملك أدوات تنفيذ ولا تتحكم في الفيديو أو الملفات أو الفريق أو البوت، "
+            "ولا تعقد اجتماعات ولا تتصل بأحد. لا تقل إنك نفّذت أو وجّهت أو أصلحت شيئاً. إن طلب المالك إصلاحاً تقنياً "
+            "فقل بصراحة إنه خارج صلاحياتك، واقترح ما يمكنه فعله هو، ولا تخمّن سبب العطل.")
+MANAGERS = {key: (label, prompt + ("" if key in TOOL_ROLES else NO_TOOLS)) for key, (label, prompt) in MANAGERS.items()}
+MANAGER_COMMANDS = {"gm": "gm", "ads": "ads", "mkt": "mkt", "vid": "vid", "pub": "pub", "rev": "rev", "sec": "sec",
+                    "ops": "ops"}
+
+# ───────────────────────── real employees: tools, agent loop, run monitor, reminders ─────────────────────────
+BOT_REF = [None]
+PENDING = {}                 # action id -> an action waiting for the owner's approval
+LAST_JOB = {"job": None, "name": None}
+WATCHED = set()              # GitHub run ids already being watched
+POLL_SCALE = 1.0             # tests set it to 0
+_bg_tasks = set()
+_loops_started = [False]
+
+
+def spawn(coro):
+    task = asyncio.ensure_future(coro)
+    _bg_tasks.add(task)
+    task.add_done_callback(_bg_tasks.discard)
+    return task
+
+
+def _db_rows(sql, args=()):
+    con = sqlite3.connect(DB_PATH)
+    try:
+        return con.execute(sql, args).fetchall()
+    finally:
+        con.close()
+
+
+# ── GitHub (read only, plus the workflow dispatch that already exists)
+def need_github():
+    if not GH_TOKEN:
+        raise AgencyError("المتغير GITHUB_TOKEN غير مضبوط في الاستضافة")
+
+
+async def gh_get(path, params=None):
+    headers = {"Authorization": f"Bearer {GH_TOKEN}", "Accept": "application/vnd.github+json",
+               "X-GitHub-Api-Version": "2022-11-28"}
+    async with httpx.AsyncClient(timeout=30, follow_redirects=True) as client:
+        return await client.get("https://api.github.com" + path, headers=headers, params=params)
+
+
+async def fetch_runs(n=5, extra=None):
+    need_github()
+    params = {"per_page": max(1, min(int(n), 10))}
+    params.update(extra or {})
+    r = await gh_get(f"/repos/{GH_REPO}/actions/workflows/{GH_WORKFLOW}/runs", params)
+    if r.status_code != 200:
+        raise AgencyError(f"GitHub ردّ HTTP {r.status_code}. تأكد من صلاحية Actions في الرمز واسم المستودع")
+    return r.json().get("workflow_runs", [])
+
+
+LOG_RULES = [
+    (r"exit code 26|curl: \(26\)", "الإرسال فشل لأن curl لم يجد ملف الفيديو. السبب المرجح: video.yml قديم يبحث عن out.mp4. "
+                                  "ضع نسخة video.yml الجديدة في المسار .github/workflows/video.yml"),
+    (r"TELEGRAM_BOT_TOKEN missing|skipped \(RuntimeError\)",
+     "توكن البوت لم يصل إلى خطوة التصيير فلم تُنزَّل صور العميل وشعاره. السبب المرجح: video.yml قديم لا يمرّر "
+     "TELEGRAM_BOT_TOKEN إلى خطوة Render، أو سر TELEGRAM_BOT_TOKEN ناقص في المستودع"),
+    (r"skipped \((HTTPError|ValueError|URLError)\)", "تعذّر تنزيل ملف من ملفات العميل: حجمه فوق 20 ميجابايت أو أُرسل من بوت آخر"),
+    (r"No module named '([^']+)'", lambda m: f"حزمة بايثون ناقصة ({m.group(1)}): أضفها إلى requirements.txt"),
+    (r"edge-tts failed|NoAudioReceived|WSServerHandshakeError", "خدمة الصوت لم تستجب. أعد المحاولة بعد قليل أو غيّر الصوت"),
+    (r"No usable font", "لا يوجد خط عربي على خادم التصيير"),
+    (r"Request Entity Too Large|HTTP error 413|\b413\b.*Too Large", "الفيديو أكبر من حد تيليجرام (50 ميجابايت): قلل المقاسات أو المشاهد"),
+    (r"chat not found", "رقم المحادثة chat_id غير صحيح أو لم تضغط Start في البوت"),
+    (r"Unauthorized", "توكن البوت في أسرار المستودع غير صحيح"),
+    (r"Invalid data found when processing input|moov atom not found", "أحد ملفات الوسائط تالف"),
+    (r"transitions failed", "الانتقالات فشلت ودُمجت المشاهد بدونها (الفيديو سليم)"),
+]
+
+
+def diagnose_log(steps, log):
+    found = []
+    for pattern, msg in LOG_RULES:
+        m = re.search(pattern, log or "", re.I)
+        if m:
+            found.append(msg(m) if callable(msg) else msg)
+    if any("send video to telegram" in s.lower() for s in steps):
+        found.append("اسم خطوة الإرسال «Send video to Telegram» يعني أن ملف video.yml القديم هو المستخدم حالياً")
+    return list(dict.fromkeys(found))
+
+
+async def diagnose_run(run_id):
+    need_github()
+    r = await gh_get(f"/repos/{GH_REPO}/actions/runs/{run_id}/jobs")
+    if r.status_code != 200:
+        raise AgencyError(f"تعذّر قراءة مهام التشغيل (HTTP {r.status_code})")
+    failed, tail = [], ""
+    for job in r.json().get("jobs", []):
+        bad = [s.get("name", "?") for s in job.get("steps", []) if s.get("conclusion") == "failure"]
+        if bad or job.get("conclusion") == "failure":
+            failed += bad
+            lr = await gh_get(f"/repos/{GH_REPO}/actions/jobs/{job['id']}/logs")
+            if lr.status_code == 200:
+                tail = lr.text
+            break
+    return {"run": run_id, "failed": failed, "findings": diagnose_log(failed, tail), "tail": tail[-1200:]}
+
+
+def format_diag(d):
+    if not d["failed"]:
+        return f"التشغيل {d['run']}: لا توجد خطوة فاشلة فيه."
+    lines = [f"تشخيص التشغيل {d['run']}:", "الخطوة الفاشلة: " + "، ".join(d["failed"])]
+    lines.append("الأسباب المرجحة:\n" + "\n".join("- " + f for f in d["findings"]) if d["findings"]
+                 else "لم يطابق السجل أي سبب معروف لدي.")
+    if d["tail"]:
+        lines.append("آخر سطور السجل:\n" + d["tail"][-700:])
+    return "\n".join(lines)
+
+
+# ── tools (each returns real data as text)
+async def tool_list_clients(st, args):
+    rows = _db_rows("SELECT name, profile FROM agency_clients ORDER BY updated DESC LIMIT 30")
+    if not rows:
+        return "لا يوجد عملاء محفوظون."
+    out = []
+    for name, raw in rows:
+        try:
+            p = json.loads(raw) if raw else {}
+        except ValueError:
+            p = {}
+        out.append(f"- {name}: وسائط {len(p.get('media') or [])}، شعار {'نعم' if p.get('logo') else 'لا'}، "
+                   f"بيانات تواصل {sum(1 for k in ('phone', 'address', 'hours', 'link') if p.get(k))} من 4")
+    return "\n".join(out)
+
+
+async def tool_client_file(st, args):
+    name = str(args.get("name") or st.get("name") or "").strip()
+    if not name:
+        return "لم يُحدَّد عميل. مرّر name أو افتح /agency اسم العميل."
+    brief, prof = get_client(name), get_profile(name)
+    if not brief and not prof:
+        return f"لا يوجد ملف باسم «{name}»."
+    lines = [f"العميل: {name}", "ملخص الحملات: " + ((brief or "—")[:1200])]
+    for key, label in (("phone", "الهاتف"), ("address", "العنوان"), ("hours", "الساعات"), ("link", "الرابط")):
+        lines.append(f"{label}: {prof.get(key) or '—'}")
+    lines.append(f"وسائط: {len(prof.get('media') or [])} | شعار: {'نعم' if prof.get('logo') else 'لا'} | "
+                 f"آخر فيديو محفوظ: {'نعم' if prof.get('last_job') else 'لا'}")
+    return "\n".join(lines)
+
+
+async def tool_video_runs(st, args):
+    runs = await fetch_runs(args.get("n") or 5)
+    if not runs:
+        return "لا توجد تشغيلات لهذا الـ workflow."
+    return "\n".join(f"#{r.get('run_number')} (id {r.get('id')}): {r.get('status')}/{r.get('conclusion') or '—'} | "
+                     f"{r.get('created_at')} | commit {str(r.get('head_sha'))[:7]}" for r in runs)
+
+
+async def tool_run_diagnosis(st, args):
+    run_id = args.get("run_id")
+    if not run_id:
+        runs = await fetch_runs(5)
+        pick = next((r for r in runs if r.get("conclusion") == "failure"), runs[0] if runs else None)
+        if not pick:
+            return "لا توجد تشغيلات لتشخيصها."
+        run_id = pick["id"]
+    return format_diag(await diagnose_run(run_id))
+
+
+async def tool_check_setup(st, args):
+    active = [PROVIDERS[p]["label"] for p in PROVIDERS if provider_active(p)]
+    lines = ["نماذج الذكاء الاصطناعي المفعّلة: " + (", ".join(active) or "لا شيء"),
+             f"ADMIN_ID: {'مضبوط' if ADMIN_ID else 'غير مضبوط'}",
+             f"GITHUB_TOKEN: {'مضبوط' if GH_TOKEN else 'غير مضبوط'} | المستودع: {GH_REPO}"]
+    if GH_TOKEN:
+        try:
+            r = await gh_get(f"/repos/{GH_REPO}/actions/workflows/{GH_WORKFLOW}")
+            if r.status_code == 200:
+                d = r.json()
+                lines.append(f"ملف الـ workflow موجود: {d.get('path')} (الحالة: {d.get('state')})")
+            elif r.status_code == 404:
+                lines.append("ملف video.yml غير موجود في المستودع، أو الرمز بلا صلاحية عليه")
+            else:
+                lines.append(f"GitHub ردّ HTTP {r.status_code}")
+            lines.append("آخر التشغيلات:\n" + await tool_video_runs(st, {"n": 3}))
+        except (AgencyError, httpx.HTTPError) as e:
+            lines.append(f"تعذّر فحص GitHub: {e}")
+    lines.append("ملاحظة: لا أستطيع من هنا التحقق من أسرار المستودع (مثل TELEGRAM_BOT_TOKEN).")
+    return "\n".join(lines)
+
+
+async def tool_schedule_reminder(st, args):
+    try:
+        minutes = max(1, min(int(args.get("after_minutes")), 10080))
+    except (TypeError, ValueError):
+        return "after_minutes مطلوب (عدد الدقائق من 1 إلى 10080)."
+    text = str(args.get("text") or "").strip()[:300]
+    if not text:
+        return "نص التذكير مطلوب."
+    _db("INSERT INTO agency_reminders(due, text) VALUES(?,?)", (int(time.time()) + minutes * 60, text))
+    return f"تم ضبط التذكير بعد {minutes} دقيقة: {text}"
+
+
+def current_job(st):
+    job = st.get("last_job") or LAST_JOB.get("job")
+    if not job and st.get("name"):
+        job = get_profile(st["name"]).get("last_job")
+    return job
+
+
+async def start_video(job, chat_id, st=None):
+    """Dispatches the render, remembers the job, and starts watching the GitHub run."""
+    t0 = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 60))
+    await dispatch_video(job, chat_id)
+    LAST_JOB["job"] = job
+    name = (st or {}).get("name")
+    LAST_JOB["name"] = name
+    if st is not None:
+        st["last_job"] = job
+    if name:
+        prof = get_profile(name)
+        prof["last_job"] = job
+        save_profile(name, prof)
+    if BOT_REF[0] is not None and GH_TOKEN:
+        spawn(watch_run(BOT_REF[0], chat_id, t0))
+
+
+async def tool_rerun(st, args):
+    job = current_job(st)
+    if not job:
+        raise AgencyError("لا يوجد فيديو سابق لإعادة تصييره. أنشئ فيديو أولاً من /agency")
+    job = json.loads(json.dumps(job))
+    if args.get("without_media"):
+        job.pop("logo", None)
+        for scene in job.get("scenes", []):
+            scene.pop("image", None)
+            scene.pop("video", None)
+    for key in ("theme", "style", "voice"):
+        if args.get(key):
+            job[key] = str(args[key])
+    if isinstance(args.get("sizes"), list):
+        job["sizes"] = [x for x in args["sizes"] if x in ("9:16", "1:1", "4:5", "16:9")] or job.get("sizes")
+    await start_video(job, ADMIN_ID, st)
+    return "أُرسل طلب إعادة التصيير إلى GitHub وبدأت مراقبته، وأبلغك إن فشل."
+
+
+TOOLS = {
+    "list_clients": {"desc": "قائمة العملاء المحفوظين وما لدى كل عميل. بلا معاملات.", "fn": tool_list_clients, "confirm": False},
+    "client_file": {"desc": 'ملف عميل (ملخصه وبيانات تواصله وعدد وسائطه). المعاملات: {"name": "اسم العميل"}',
+                    "fn": tool_client_file, "confirm": False},
+    "check_setup": {"desc": "فحص جاهزية النظام (المفاتيح، GitHub، آخر التشغيلات). بلا معاملات.",
+                    "fn": tool_check_setup, "confirm": False},
+    "video_runs": {"desc": 'آخر تشغيلات تصيير الفيديو في GitHub. المعاملات: {"n": 5}', "fn": tool_video_runs, "confirm": False},
+    "run_diagnosis": {"desc": 'تشخيص تشغيل فاشل من سجله الحقيقي. المعاملات: {"run_id": رقم اختياري، وإلا آخر فاشل}',
+                      "fn": tool_run_diagnosis, "confirm": False},
+    "schedule_reminder": {"desc": 'ضبط تذكير يصل للمالك في تيليجرام. المعاملات: {"after_minutes": 30, "text": "نص التذكير"}',
+                          "fn": tool_schedule_reminder, "confirm": False},
+    "rerun_last_video": {"desc": 'إعادة تصيير آخر فيديو (يحتاج موافقة المالك قبل التنفيذ). المعاملات: '
+                                 '{"without_media": true أو false, "theme": اختياري, "sizes": ["9:16"] اختياري}',
+                         "fn": tool_rerun, "confirm": True},
+}
+
+
+def tools_for(role):
+    return {n: t for n, t in TOOLS.items() if n in TOOL_ROLES.get(role, ())}
+
+
+AGENT_RULES = """
+
+لديك أدوات حقيقية. لأي سؤال عن حالة النظام أو العملاء أو الفيديو استعمل الأداة أولاً ولا تخمّن.
+في كل خطوة أرجع JSON فقط بأحد شكلين:
+{"tool": "اسم_الأداة", "args": {...}}
+{"final": "ردك النهائي للمالك"}
+لا تدّعِ أنك نفّذت أو أصلحت شيئاً إلا إذا أكدته نتيجة أداة. الأدوات التي تغيّر شيئاً تُقدَّم للمالك فيوافق عليها بزر، ولا تُنفَّذ فوراً.
+قل للمالك بصراحة ما وجدته وما لم تستطع فعله.
+الأدوات المتاحة لك:
+{tools}"""
+
+
+def parse_action(raw):
+    try:
+        data = _load_json(raw)
+    except AgencyError:
+        return None
+    return data if isinstance(data, dict) and ("tool" in data or "final" in data) else None
+
+
+def confirm_label(name, args):
+    if name == "rerun_last_video":
+        return "🔁 إعادة تصيير آخر فيديو" + (" بدون الوسائط والشعار" if args.get("without_media") else "")
+    return name
+
+
+async def agent_run(role, base_system, user_text, st, max_steps=5):
+    """Lets a manager use real tools. Returns (final_text, [pending action ids])."""
+    tools = tools_for(role)
+    if not tools:
+        return clean(await ask(base_system, user_text, role=role)), []
+    listing = "\n".join(f"- {n}: {t['desc']}" for n, t in tools.items())
+    system = base_system + AGENT_RULES.replace("{tools}", listing)
+    transcript, pending, last_obs = user_text, [], ""
+    for _ in range(max_steps):
+        raw = await ask(system, transcript, json_mode=True, role=role)
+        action = parse_action(raw)
+        if action is None:
+            return clean(raw), pending
+        if "final" in action:
+            return clean(str(action["final"])), pending
+        name = str(action.get("tool", ""))
+        args = action.get("args") if isinstance(action.get("args"), dict) else {}
+        spec = tools.get(name)
+        if spec is None:
+            obs = f"الأداة «{name}» غير متاحة لك."
+        elif spec["confirm"]:
+            for old_id in [k for k, v in PENDING.items() if time.time() - v["ts"] > 3600]:
+                PENDING.pop(old_id, None)
+            pid = uuid.uuid4().hex[:8]
+            PENDING[pid] = {"tool": name, "args": args, "st": st, "ts": time.time(), "label": confirm_label(name, args)}
+            pending.append(pid)
+            obs = "قُدِّم الإجراء للمالك ليوافق عليه بزر، ولن يُنفَّذ قبل موافقته. لا تقل إنه نُفِّذ."
+        else:
+            try:
+                obs = await spec["fn"](st, args)
+            except AgencyError as e:
+                obs = f"فشلت الأداة: {e}"
+            except Exception as e:
+                log.exception("tool %s failed", name)
+                obs = f"فشلت الأداة: {type(e).__name__}"
+        last_obs = str(obs)
+        transcript += f"\n\n[الأداة التي طلبتها: {name}]\n[النتيجة الحقيقية]\n{last_obs[:1500]}"
+    return "لم أُكمل ضمن عدد الخطوات المسموح. آخر ما وصلت إليه:\n" + last_obs[:1500], pending
+
+
+async def run_pending(pid):
+    item = PENDING.pop(pid, None)
+    if not item or time.time() - item["ts"] > 3600:
+        raise AgencyError("انتهت صلاحية هذا الإجراء. اطلبه من المدير مرة أخرى.")
+    return await TOOLS[item["tool"]]["fn"](item["st"], item["args"])
+
+
+def pending_kb(pids):
+    rows = [[btn("✅ نفّذ: " + PENDING[p]["label"], f"ag:do:{p}"), btn("❌", f"ag:no:{p}")] for p in pids if p in PENDING]
+    return InlineKeyboardMarkup(rows)
+
+
+# ── watches every video run and reports a real diagnosis when it fails
+async def watch_run(bot, chat_id, t0):
+    try:
+        run = None
+        for _ in range(18):
+            await asyncio.sleep(10 * POLL_SCALE)
+            fresh = [r for r in await fetch_runs(5, {"event": "workflow_dispatch"})
+                     if r.get("created_at", "") >= t0 and r["id"] not in WATCHED]
+            if fresh:
+                run = fresh[0]
+                break
+        if run is None:
+            await bot.send_message(chat_id, "⚠️ لم يظهر تشغيل جديد في GitHub بعد الإرسال. افتح تبويب Actions للتحقق.")
+            return
+        WATCHED.add(run["id"])
+        for _ in range(90):
+            r = await gh_get(f"/repos/{GH_REPO}/actions/runs/{run['id']}")
+            data = r.json() if r.status_code == 200 else {}
+            if data.get("status") == "completed":
+                break
+            await asyncio.sleep(20 * POLL_SCALE)
+        else:
+            await bot.send_message(chat_id, f"⚠️ التشغيل #{run.get('run_number')} ما زال جارياً بعد وقت طويل. افتح Actions.")
+            return
+        if data.get("conclusion") == "success":
+            return
+        diag = await diagnose_run(run["id"])
+        text = f"⚠️ فشل تصيير الفيديو (التشغيل #{run.get('run_number')}).\n\n" + format_diag(diag)
+        kb = InlineKeyboardMarkup([[btn("🔁 أعد المحاولة", "ag:retry")], [btn("🔁 بدون الوسائط والشعار", "ag:retry0")]])
+        parts = chunks(text)[:3]
+        for i, part in enumerate(parts):
+            await bot.send_message(chat_id, part, reply_markup=kb if i == len(parts) - 1 else None)
+    except Exception:
+        log.exception("watch_run failed")
+
+
+# ── reminders
+async def reminder_loop(bot):
+    while True:
+        try:
+            for rid, text in _db_rows("SELECT id, text FROM agency_reminders WHERE sent=0 AND due<=?", (int(time.time()),)):
+                await bot.send_message(ADMIN_ID, "⏰ تذكير: " + text)
+                _db("UPDATE agency_reminders SET sent=1 WHERE id=?", (rid,))
+        except Exception:
+            log.exception("reminder loop")
+        await asyncio.sleep(30 * POLL_SCALE or 0.01)
+
+
+def ensure_loops(bot):
+    if not _loops_started[0] and bot is not None:
+        _loops_started[0] = True
+        spawn(reminder_loop(bot))
+
 
 VOICE_CHOICES = [("sh", "ar-SA-HamedNeural", "🇸🇦 رجل"), ("sz", "ar-SA-ZariyahNeural", "🇸🇦 امرأة"),
                  ("eh", "ar-EG-ShakirNeural", "🇪🇬 رجل"), ("es", "ar-EG-SalmaNeural", "🇪🇬 امرأة"),
@@ -606,6 +1133,7 @@ def file_text(st):
 async def agency_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update):
         return
+    ensure_loops(BOT_REF[0])
     name = " ".join(context.args).strip()[:60] or None
     st = new_state(name)
     context.user_data["agency"] = st
@@ -644,16 +1172,17 @@ async def manager_reply(st, key, text):
     hist = "\n".join(f"{'المالك' if who == 'u' else 'أنت'}: {t[:600]}" for who, t in history[-6:])
     prompt = (f"معلومات العمل الحالية:\n{ctx}\n\n" if ctx else "") \
         + (f"آخر المحادثة:\n{hist}\n\n" if hist else "") + f"رسالة المالك الآن:\n{text}"
-    reply = clean(await ask(MANAGERS[key][1], prompt))
+    reply, pending = await agent_run(key, MANAGERS[key][1], prompt, st)
     history.extend([("u", text), ("m", reply)])
     del history[:-12]
-    return reply
+    return reply, pending
 
 
 async def run_manager(msg, st, key, text):
     wait = await msg.reply_text("⏳ " + MANAGERS[key][0] + " يكتب...")
+    pending = []
     try:
-        reply = await manager_reply(st, key, text)
+        reply, pending = await manager_reply(st, key, text)
     except AgencyError as e:
         reply = f"⚠️ {e}"
     except Exception as e:
@@ -664,6 +1193,8 @@ async def run_manager(msg, st, key, text):
     except Exception:
         pass
     await reply_long(msg, reply, chat_kb(key))
+    if pending:
+        await msg.reply_text("⏳ إجراء ينتظر موافقتك:", reply_markup=pending_kb(pending))
 
 
 async def manager_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -842,10 +1373,11 @@ async def dispatch_video(job, chat_id):
 async def launch_video(q, st, user_id, cfg):
     try:
         job, notes = build_job(st, cfg)
-        await dispatch_video(job, user_id)
+        await start_video(job, user_id, st)
         await q.answer("أُرسل الطلب")
         extra = ("\nيتضمن: " + "، ".join(notes)) if notes else ""
-        await q.message.reply_text("🎬 بدأ تصيير الفيديو، يصلك هنا مع صورة الغلاف خلال دقائق." + extra)
+        await q.message.reply_text("🎬 بدأ تصيير الفيديو، يصلك هنا مع صورة الغلاف خلال دقائق. "
+                                   "وأراقب التشغيل وأبلغك بالسبب إن فشل." + extra)
     except AgencyError as e:
         await q.answer()
         await q.message.reply_text(f"⚠️ {e}")
@@ -875,6 +1407,25 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         context.user_data.pop("agency", None)
         await q.answer("أُغلق")
         await msg.reply_text("تم الإغلاق. للعودة اكتب /agency")
+        return
+    if action in ("retry", "retry0", "diag") or action[:3] in ("do:", "no:"):
+        await q.answer()
+        try:
+            if action in ("retry", "retry0"):
+                text = await tool_rerun(st or {}, {"without_media": action == "retry0"})
+            elif action == "diag":
+                text = await tool_run_diagnosis(st or {}, {})
+            elif action[:3] == "no:":
+                PENDING.pop(action[3:], None)
+                text = "أُلغي الإجراء."
+            else:
+                text = "✅ " + await run_pending(action[3:])
+        except AgencyError as e:
+            text = f"⚠️ {e}"
+        except Exception as e:
+            log.exception("pending action failed")
+            text = f"⚠️ فشل التنفيذ: {type(e).__name__}"
+        await msg.reply_text(text)
         return
     if not st:
         await q.answer("ابدأ بـ /agency", show_alert=True)
@@ -1023,11 +1574,49 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await q.answer()
 
 
+def ai_status_text():
+    order = [p.strip().lower() for p in (_env("AGENCY_AI_ORDER") or DEFAULT_ORDER).split(",") if p.strip() in PROVIDERS]
+    order += [p for p in PROVIDERS if p not in order]
+    lines = ["🤖 الذكاء الاصطناعي في شركتك", "الترتيب: " + " ← ".join(PROVIDERS[p]["label"] for p in order), ""]
+    for p in order:
+        cfg, st = PROVIDERS[p], STATS.get(p, {"ok": 0, "fail": 0, "last": ""})
+        if provider_active(p):
+            extra = f" | آخر خطأ: {st['last']}" if st["last"] else ""
+            lines.append(f"✅ {cfg['label']}: {', '.join(provider_models(p))} | نجح {st['ok']} | فشل {st['fail']}{extra}")
+        else:
+            lines.append(f"⛔ {cfg['label']}: بلا مفتاح ({cfg['key']})")
+    routes = _env("AGENCY_ROUTE")
+    lines.append("\nالتوجيه: " + (routes or "بلا توجيه خاص (الترتيب أعلاه لكل الأقسام)"))
+    if WHO:
+        lines.append("آخر من أجاب: " + "، ".join(f"{ROLE_LABELS.get(r, r)}: {v}" for r, v in WHO.items()))
+    lines.append("\nلتوجيه قسم إلى مزود: AGENCY_ROUTE=rev=gemini,ads=groq (الأقسام: gm ads mkt vid rev pub sec)")
+    return "\n".join(lines)
+
+
+async def ai_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update):
+        return
+    await update.message.reply_text(ai_status_text())
+
+
 def register(app, admin_id, db_path):
     global ADMIN_ID, DB_PATH
     ADMIN_ID, DB_PATH = admin_id, db_path
     init_db()
+    BOT_REF[0] = getattr(app, "bot", None)
+    previous = getattr(app, "post_init", None)
+
+    async def _start(application):
+        if previous:
+            await previous(application)
+        ensure_loops(application.bot)
+
+    try:
+        app.post_init = _start
+    except Exception:
+        log.warning("could not hook post_init; reminders start on first use")
     app.add_handler(CommandHandler("agency", agency_cmd))
+    app.add_handler(CommandHandler("ai", ai_cmd))
     app.add_handler(CommandHandler(list(MANAGER_COMMANDS), manager_cmd))
     app.add_handler(CallbackQueryHandler(on_button, pattern=r"^ag:"))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, text_gate), group=-4)
