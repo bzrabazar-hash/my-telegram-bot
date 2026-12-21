@@ -9,6 +9,8 @@ Environment variables (set them in the host settings, never in GitHub):
   AGENCY_VOICE    optional  - edge-tts voice name, e.g. ar-SA-HamedNeural
 """
 import asyncio
+import base64
+import difflib
 import json
 import logging
 import os
@@ -397,6 +399,7 @@ def init_db():
         _db("ALTER TABLE agency_clients ADD COLUMN profile TEXT")
     except sqlite3.OperationalError:
         pass   # column already there
+    _db("CREATE TABLE IF NOT EXISTS agency_backups (id INTEGER PRIMARY KEY AUTOINCREMENT, path TEXT, old_text TEXT, ts INTEGER, note TEXT)")
     _db("CREATE TABLE IF NOT EXISTS agency_reminders (id INTEGER PRIMARY KEY AUTOINCREMENT, due INTEGER, text TEXT, sent INTEGER DEFAULT 0)")
 
 
@@ -627,11 +630,12 @@ MANAGERS["ops"] = ("🛠️ مهندس التشغيل",
                    COMMON + "\nأنت مهندس التشغيل. تفحص جاهزية النظام وتشخّص أعطال تصيير الفيديو من السجلات الفعلية "
                             "في GitHub عبر أدواتك، ولا تخمّن. اشرح للمالك السبب والخطوة العملية التي عليه فعلها.")
 TOOL_ROLES = {
-    "gm": {"list_clients", "client_file", "check_setup", "video_runs", "schedule_reminder"},
+    "gm": {"list_clients", "client_file", "check_setup", "video_runs", "schedule_reminder", "repo_status"},
     "sec": {"list_clients", "client_file", "schedule_reminder", "check_setup"},
-    "vid": {"client_file", "video_runs", "run_diagnosis", "rerun_last_video"},
+    "vid": {"client_file", "video_runs", "run_diagnosis", "rerun_last_video", "repo_status"},
     "pub": {"client_file", "schedule_reminder"},
-    "ops": {"check_setup", "video_runs", "run_diagnosis", "rerun_last_video", "client_file", "list_clients"},
+    "ops": {"check_setup", "video_runs", "run_diagnosis", "rerun_last_video", "client_file", "list_clients",
+            "repo_status", "sync_video_repo", "read_repo_file", "propose_edit", "revert_last_change"},
 }
 NO_TOOLS = ("\nأنت نموذج لغوي يكتب نصاً فقط: لا تملك أدوات تنفيذ ولا تتحكم في الفيديو أو الملفات أو الفريق أو البوت، "
             "ولا تعقد اجتماعات ولا تتصل بأحد. لا تقل إنك نفّذت أو وجّهت أو أصلحت شيئاً. إن طلب المالك إصلاحاً تقنياً "
@@ -671,11 +675,15 @@ def need_github():
         raise AgencyError("المتغير GITHUB_TOKEN غير مضبوط في الاستضافة")
 
 
-async def gh_get(path, params=None):
+async def gh_request(method, path, params=None, json=None):
     headers = {"Authorization": f"Bearer {GH_TOKEN}", "Accept": "application/vnd.github+json",
                "X-GitHub-Api-Version": "2022-11-28"}
     async with httpx.AsyncClient(timeout=30, follow_redirects=True) as client:
-        return await client.get("https://api.github.com" + path, headers=headers, params=params)
+        return await client.request(method, "https://api.github.com" + path, headers=headers, params=params, json=json)
+
+
+async def gh_get(path, params=None):
+    return await gh_request("GET", path, params=params)
 
 
 async def fetch_runs(n=5, extra=None):
@@ -872,6 +880,226 @@ async def tool_rerun(st, args):
     return "أُرسل طلب إعادة التصيير إلى GitHub وبدأت مراقبته، وأبلغك إن فشل."
 
 
+# ── GitHub files: read, compare with the known-good copy, edit with approval, roll back
+try:
+    import video_assets          # the known-good make_video.py / video.yml / requirements.txt (generated file)
+except ImportError:
+    video_assets = None
+
+ASSET_PATHS = {"make_video.py": "make_video.py", "video.yml": ".github/workflows/video.yml",
+               "requirements.txt": "requirements.txt"}
+EDITABLE = set(ASSET_PATHS.values())
+MAX_FILE_BYTES = 200_000
+NEW_PENDING = []             # approval requests created by tools during the current agent run
+PERM_HINT = ("الرمز لا يملك الصلاحية. في GitHub افتح رمزك الدقيق (Fine-grained token) وفعّل: Contents ثم Read and write، "
+             "ولملف video.yml فعّل أيضاً Workflows ثم Read and write")
+
+
+def norm(text):
+    return (text or "").replace("\r\n", "\n").strip()
+
+
+def add_pending(label, tool, args, st):
+    for old_id in [k for k, v in PENDING.items() if time.time() - v["ts"] > 3600]:
+        PENDING.pop(old_id, None)
+    pid = uuid.uuid4().hex[:8]
+    PENDING[pid] = {"tool": tool, "args": args, "st": st, "ts": time.time(), "label": label}
+    NEW_PENDING.append(pid)
+    return pid
+
+
+async def repo_file(path):
+    """Returns (text, sha) of a file in the video repository, or (None, None) if it does not exist."""
+    need_github()
+    r = await gh_request("GET", f"/repos/{GH_REPO}/contents/{path}", params={"ref": GH_REF})
+    if r.status_code == 404:
+        return None, None
+    if r.status_code in (401, 403):
+        raise AgencyError(PERM_HINT)
+    if r.status_code != 200:
+        raise AgencyError(f"GitHub ردّ HTTP {r.status_code} عند قراءة {path}")
+    data = r.json()
+    return base64.b64decode(data.get("content", "")).decode("utf-8", "replace"), data.get("sha")
+
+
+async def commit_file(path, text, sha, message):
+    body = {"message": message, "content": base64.b64encode(text.encode("utf-8")).decode(), "branch": GH_REF}
+    if sha:
+        body["sha"] = sha
+    r = await gh_request("PUT", f"/repos/{GH_REPO}/contents/{path}", json=body)
+    if r.status_code not in (200, 201):
+        raise AgencyError(f"فشل الحفظ في GitHub (HTTP {r.status_code}). " + PERM_HINT)
+    return r.json().get("content", {}).get("sha")
+
+
+def validate_text(path, text):
+    """Returns an error text, or None when the content looks sound."""
+    if len(text.encode("utf-8")) > MAX_FILE_BYTES:
+        return "الملف أكبر من الحد المسموح"
+    if path.endswith(".py"):
+        try:
+            compile(text, path, "exec")
+        except SyntaxError as e:
+            return f"خطأ في صياغة بايثون: السطر {e.lineno}: {e.msg}"
+    elif path.endswith((".yml", ".yaml")):
+        if any(line.startswith("\t") or re.match(r" *\t", line) for line in text.splitlines()):
+            return "ملف YAML فيه رمز Tab في بداية سطر، وهذا غير مسموح"
+        try:
+            import yaml
+            data = yaml.safe_load(text)
+            if not isinstance(data, dict) or "jobs" not in data or not ("on" in data or True in data):
+                return "ملف الـ workflow ينقصه القسمان on وjobs"
+        except ImportError:
+            if "jobs:" not in text or "steps:" not in text:
+                return "ملف الـ workflow ينقصه jobs أو steps"
+        except Exception as e:
+            return f"ملف YAML غير صالح: {str(e)[:150]}"
+    elif path.endswith("requirements.txt"):
+        for line in text.splitlines():
+            if line.strip() and not re.fullmatch(r"[A-Za-z0-9_.\-\[\]]+\s*([<>=!~]=?\s*[A-Za-z0-9_.*]+\s*)?", line.strip()):
+                return f"سطر غير صالح في requirements.txt: {line[:60]}"
+    return None
+
+
+def make_diff(old, new, path):
+    lines = list(difflib.unified_diff((old or "").splitlines(), new.splitlines(), f"قبل/{path}", f"بعد/{path}", lineterm="", n=1))
+    text = "\n".join(lines)
+    return text[:1400] + ("\n..." if len(text) > 1400 else "")
+
+
+async def tool_repo_status(st, args):
+    if video_assets is None:
+        return "ملف video_assets.py غير مرفوع مع البوت، فلا توجد نسخة مرجعية للمقارنة."
+    lines = []
+    for key, path in ASSET_PATHS.items():
+        text, _ = await repo_file(path)
+        if text is None:
+            lines.append(f"- {path}: غير موجود في المستودع")
+        elif norm(text) == norm(video_assets.FILES[key]):
+            lines.append(f"- {path}: مطابق للنسخة الحديثة ✅")
+        else:
+            lines.append(f"- {path}: يختلف عن النسخة الحديثة (قديم أو معدَّل) ⚠️")
+    return "حالة ملفات مستودع الفيديو مقارنة بالنسخة الحديثة (إصدار " + str(getattr(video_assets, "VERSION", "?")) + "):\n" + "\n".join(lines)
+
+
+async def tool_sync_video_repo(st, args):
+    if video_assets is None:
+        return "ملف video_assets.py غير مرفوع مع البوت، فلا توجد نسخة حديثة أحدّث بها."
+    diffs, paths = [], []
+    for key, path in ASSET_PATHS.items():
+        text, _ = await repo_file(path)
+        if text is None or norm(text) != norm(video_assets.FILES[key]):
+            paths.append(path)
+            diffs.append(f"### {path}\n" + (make_diff(text, video_assets.FILES[key], path)[:600] if text else "(ملف جديد)"))
+    if not paths:
+        return "كل ملفات مستودع الفيديو مطابقة للنسخة الحديثة، لا حاجة للتحديث."
+    add_pending(f"🔄 تحديث {len(paths)} من ملفات الفيديو", "apply_sync", {"paths": paths}, st)
+    return f"الملفات المختلفة ({len(paths)}): " + "، ".join(paths) + "\nملخص الفروق:\n" + "\n\n".join(diffs) + \
+           "\nجهزت التحديث وينتظر موافقتك بزر."
+
+
+async def tool_read_repo_file(st, args):
+    path = str(args.get("path") or "")
+    if path not in EDITABLE:
+        return "المسارات المسموحة: " + "، ".join(sorted(EDITABLE))
+    text, _ = await repo_file(path)
+    if text is None:
+        return f"{path} غير موجود."
+    lines = text.splitlines()
+    try:
+        start = max(int(args.get("start_line") or 1), 1)
+        end = min(int(args.get("end_line") or start + 119), len(lines))
+    except (TypeError, ValueError):
+        start, end = 1, min(120, len(lines))
+    body = "\n".join(f"{i}: {lines[i - 1]}" for i in range(start, end + 1))
+    return f"{path} (الأسطر {start}-{end} من {len(lines)}):\n{body}"[:6000]
+
+
+async def tool_propose_edit(st, args):
+    path = str(args.get("path") or "")
+    old, new, reason = str(args.get("old") or ""), str(args.get("new") if args.get("new") is not None else ""), str(args.get("reason") or "")[:120]
+    if path not in EDITABLE:
+        return "المسارات المسموحة للتعديل: " + "، ".join(sorted(EDITABLE))
+    if not old:
+        return "المعامل old مطلوب: النص الحالي المراد استبداله، منسوخاً حرفياً من الملف."
+    text, sha = await repo_file(path)
+    if text is None:
+        return f"{path} غير موجود."
+    count = text.count(old)
+    if count != 1:
+        return f"النص old يظهر {count} مرة في الملف والمطلوب مرة واحدة بالضبط. وسّعه بأسطر مجاورة أو انسخه حرفياً."
+    updated = text.replace(old, new, 1)
+    problem = validate_text(path, updated)
+    if problem:
+        return f"رفضت التعديل قبل عرضه عليك لأنه يكسر الملف: {problem}"
+    add_pending(f"✏️ تعديل {path}" + (f": {reason}" if reason else ""), "apply_edit",
+                {"path": path, "text": updated, "base_sha": sha, "reason": reason}, st)
+    return f"جهزت تعديلاً على {path} وهذه الفروق:\n{make_diff(text, updated, path)}\nينتظر موافقتك بزر، ولم يُحفظ شيء بعد."
+
+
+async def tool_revert_last_change(st, args):
+    rows = _db_rows("SELECT id, path, ts, note FROM agency_backups ORDER BY id DESC LIMIT 1")
+    if not rows:
+        return "لا توجد تعديلات سابقة محفوظة للتراجع عنها."
+    bid, path, ts, note = rows[0]
+    add_pending(f"↩️ التراجع عن آخر تعديل في {path}", "apply_revert", {"id": bid}, st)
+    return f"آخر تعديل محفوظ: {path} ({note or 'بلا وصف'}). جهزت التراجع عنه وينتظر موافقتك بزر."
+
+
+# executed only after the owner presses the approval button
+def _backup(path, old_text, note):
+    _db("INSERT INTO agency_backups(path, old_text, ts, note) VALUES(?,?,?,?)", (path, old_text or "", int(time.time()), note))
+    _db("DELETE FROM agency_backups WHERE id NOT IN (SELECT id FROM agency_backups ORDER BY id DESC LIMIT 20)")
+
+
+async def apply_sync(st, args):
+    done = []
+    for key, path in ASSET_PATHS.items():
+        if path not in args["paths"]:
+            continue
+        new_text = video_assets.FILES[key]
+        problem = validate_text(path, new_text)
+        if problem:
+            raise AgencyError(f"النسخة الحديثة لـ {path} لم تنجح في الفحص: {problem}")
+        text, sha = await repo_file(path)
+        _backup(path, text, "تحديث إلى النسخة الحديثة")
+        await commit_file(path, new_text, sha, f"تحديث {path} إلى النسخة الحديثة من البوت")
+        done.append(path)
+    return "حُدِّثت الملفات: " + "، ".join(done) + ". أعد تصيير الفيديو الآن للتجربة."
+
+
+async def apply_edit(st, args):
+    path = args["path"]
+    text, sha = await repo_file(path)
+    if sha != args["base_sha"]:
+        raise AgencyError("تغيّر الملف في GitHub بعد المعاينة، لذا لم أحفظ. اطلب التعديل من جديد.")
+    problem = validate_text(path, args["text"])
+    if problem:
+        raise AgencyError(f"فشل الفحص قبل الحفظ: {problem}")
+    _backup(path, text, args.get("reason") or "تعديل من مهندس التشغيل")
+    await commit_file(path, args["text"], sha, f"{args.get('reason') or 'تعديل'} (مهندس التشغيل بعد موافقة المالك)")
+    return f"حُفظ التعديل في {path}. للتراجع اطلب من مهندس التشغيل التراجع عن آخر تعديل."
+
+
+async def apply_revert(st, args):
+    rows = _db_rows("SELECT path, old_text FROM agency_backups WHERE id=?", (args["id"],))
+    if not rows:
+        raise AgencyError("النسخة المحفوظة لم تعد موجودة.")
+    path, old_text = rows[0]
+    current, sha = await repo_file(path)
+    problem = validate_text(path, old_text) if old_text else "النسخة القديمة فارغة"
+    if problem:
+        raise AgencyError(f"لم أتراجع لأن النسخة القديمة لا تجتاز الفحص: {problem}")
+    _backup(path, current, "قبل التراجع")
+    await commit_file(path, old_text, sha, f"تراجع عن آخر تعديل في {path}")
+    _db("DELETE FROM agency_backups WHERE id=?", (args["id"],))
+    return f"أعدت {path} إلى نسخته السابقة."
+
+
+APPLY = {"apply_sync": apply_sync, "apply_edit": apply_edit, "apply_revert": apply_revert}
+DIRECT_TOOLS = {"run_diagnosis", "repo_status", "sync_video_repo", "propose_edit"}    # their results are shown to the owner verbatim
+
+
 TOOLS = {
     "list_clients": {"desc": "قائمة العملاء المحفوظين وما لدى كل عميل. بلا معاملات.", "fn": tool_list_clients, "confirm": False},
     "client_file": {"desc": 'ملف عميل (ملخصه وبيانات تواصله وعدد وسائطه). المعاملات: {"name": "اسم العميل"}',
@@ -883,6 +1111,18 @@ TOOLS = {
                       "fn": tool_run_diagnosis, "confirm": False},
     "schedule_reminder": {"desc": 'ضبط تذكير يصل للمالك في تيليجرام. المعاملات: {"after_minutes": 30, "text": "نص التذكير"}',
                           "fn": tool_schedule_reminder, "confirm": False},
+    "repo_status": {"desc": "مقارنة ملفات مستودع الفيديو (make_video.py وvideo.yml وrequirements.txt) بالنسخة الحديثة المعروفة. بلا معاملات.",
+                    "fn": tool_repo_status, "confirm": False},
+    "sync_video_repo": {"desc": "تجهيز تحديث ملفات مستودع الفيديو إلى النسخة الحديثة المعروفة (يُحفظ فقط بعد موافقة المالك بزر). بلا معاملات.",
+                        "fn": tool_sync_video_repo, "confirm": False},
+    "read_repo_file": {"desc": 'قراءة ملف من مستودع الفيديو مع أرقام الأسطر. المعاملات: {"path": "make_video.py", "start_line": 1, "end_line": 80}',
+                       "fn": tool_read_repo_file, "confirm": False},
+    "propose_edit": {"desc": 'تجهيز تعديل صغير على ملف: يستبدل النص old (يظهر مرة واحدة بالضبط، منسوخاً حرفياً بعد قراءة الملف) بالنص new، '
+                             'ويفحص الصياغة ويعرض الفروق، ولا يُحفظ إلا بعد موافقة المالك بزر. '
+                             'المعاملات: {"path": "...", "old": "...", "new": "...", "reason": "سبب قصير"}',
+                     "fn": tool_propose_edit, "confirm": False},
+    "revert_last_change": {"desc": "تجهيز التراجع عن آخر تعديل حفظه المهندس (بعد موافقة المالك بزر). بلا معاملات.",
+                           "fn": tool_revert_last_change, "confirm": False},
     "rerun_last_video": {"desc": 'إعادة تصيير آخر فيديو (يحتاج موافقة المالك قبل التنفيذ). المعاملات: '
                                  '{"without_media": true أو false, "theme": اختياري, "sizes": ["9:16"] اختياري}',
                          "fn": tool_rerun, "confirm": True},
@@ -903,6 +1143,19 @@ AGENT_RULES = """
 قل للمالك بصراحة ما وجدته وما لم تستطع فعله.
 الأدوات المتاحة لك:
 {tools}"""
+
+
+def drain_pending():
+    ids = list(NEW_PENDING)
+    NEW_PENDING.clear()
+    return ids
+
+
+def show_verbatim(items):
+    items = [i for i in items if i]
+    if not items:
+        return ""
+    return "\n\n📎 ما قرأته فعلاً من النظام:\n" + "\n\n".join(i[:1200] for i in items)[:3000]
 
 
 def parse_action(raw):
@@ -926,14 +1179,15 @@ async def agent_run(role, base_system, user_text, st, max_steps=5):
         return clean(await ask(base_system, user_text, role=role)), []
     listing = "\n".join(f"- {n}: {t['desc']}" for n, t in tools.items())
     system = base_system + AGENT_RULES.replace("{tools}", listing)
-    transcript, pending, last_obs = user_text, [], ""
+    transcript, pending, last_obs, verbatim = user_text, [], "", []
+    NEW_PENDING.clear()
     for _ in range(max_steps):
         raw = await ask(system, transcript, json_mode=True, role=role)
         action = parse_action(raw)
         if action is None:
-            return clean(raw), pending
+            return clean(raw) + show_verbatim(verbatim), pending + drain_pending()
         if "final" in action:
-            return clean(str(action["final"])), pending
+            return clean(str(action["final"])) + show_verbatim(verbatim), pending + drain_pending()
         name = str(action.get("tool", ""))
         args = action.get("args") if isinstance(action.get("args"), dict) else {}
         spec = tools.get(name)
@@ -955,15 +1209,18 @@ async def agent_run(role, base_system, user_text, st, max_steps=5):
                 log.exception("tool %s failed", name)
                 obs = f"فشلت الأداة: {type(e).__name__}"
         last_obs = str(obs)
+        if name in DIRECT_TOOLS and spec is not None:
+            verbatim.append(last_obs)
         transcript += f"\n\n[الأداة التي طلبتها: {name}]\n[النتيجة الحقيقية]\n{last_obs[:1500]}"
-    return "لم أُكمل ضمن عدد الخطوات المسموح. آخر ما وصلت إليه:\n" + last_obs[:1500], pending
+    return "لم أُكمل ضمن عدد الخطوات المسموح. آخر ما وصلت إليه:\n" + last_obs[:1500] + show_verbatim(verbatim), pending + drain_pending()
 
 
 async def run_pending(pid):
     item = PENDING.pop(pid, None)
     if not item or time.time() - item["ts"] > 3600:
         raise AgencyError("انتهت صلاحية هذا الإجراء. اطلبه من المدير مرة أخرى.")
-    return await TOOLS[item["tool"]]["fn"](item["st"], item["args"])
+    fn = APPLY.get(item["tool"]) or TOOLS[item["tool"]]["fn"]
+    return await fn(item["st"], item["args"])
 
 
 def pending_kb(pids):
