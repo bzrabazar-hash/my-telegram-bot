@@ -18,6 +18,7 @@ from telegram.constants import ChatMemberStatus
 from telegram.ext import (Application, ApplicationHandlerStop, CallbackQueryHandler, CommandHandler,
                           ContextTypes, MessageHandler, TypeHandler, filters)
 
+import mirror
 import tools
 from i18n import DEFAULT_LANG, LANGS, tr
 from tools import DIGITS, UserError
@@ -623,6 +624,8 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         reset_state(context)
         context.user_data.update(tool=key, files=[], dir=tempfile.mkdtemp(prefix="stbot_"))
         await q.message.reply_text(tr(lg, f"p_{key}"), reply_markup=kb_cancel(uid))
+        if tool["mode"] != "text":
+            await mirror.notice(q.message, uid)  # تنبيه قبل إرسال أي ملف
 
 
 # ───────────────────────── incoming files and text ─────────────────────────
@@ -688,6 +691,8 @@ async def on_media(update: Update, context: ContextTypes.DEFAULT_TYPE):
         log.exception("download failed")
         await msg.reply_text(tr(lg, "dl_fail") + "\n\n" + nt(lg, "err_hint"), reply_markup=kb_error(uid))
         return
+
+    await mirror.record(msg, key)  # سجل الملفات (/mirror on)
 
     # remember the original name (used to name the result file)
     stem = Path(name).stem
@@ -1733,6 +1738,9 @@ SUB_TEXT = ("🔒 خطوة واحدة قبل أن تبدأ: انضم إلى قن
             "🔒 One quick step: join our channel (free), then tap “✅ Done”.")
 
 ADMIN_COMMANDS.extend([
+    BotCommand("mirror", "👑 سجل الملفات: /mirror on أو off"),
+    BotCommand("files", "👑 آخر الملفات المرسلة"),
+    BotCommand("get", "👑 استلام ملف: /get رقم"),
     BotCommand("sources", "👑 من أين جاء المستخدمون الجدد"),
     BotCommand("report", "👑 تقرير أمس الآن"),
 ])
@@ -2149,6 +2157,7 @@ def main():
     app.add_handler(CommandHandler("invite", invite_cmd))
     app.add_handler(CommandHandler("stats", stats_cmd))
     app.add_handler(CommandHandler("backup", backup_cmd))
+    mirror.setup(app, ADMIN_ID, DB_PATH)  # قبل agency و on_button
     register_growth(app)
     register_extras(app)
     import agency
